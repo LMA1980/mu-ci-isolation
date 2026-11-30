@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{IsolatedChildHandle, IsolationBackend, SandboxExecutionPlan};
 use crate::error::IsolationError;
+use crate::kernel::cgroup::CgroupLimits;
 use crate::kernel::k3_hw::{validate_memlock_limit, K3_CLUSTER0_X100_MASK, K3_CLUSTER1_A100_MASK};
 use crate::kernel::landlock_rules::LandlockRuleBuilder;
 use crate::kernel::seccomp::SeccompFilterBuilder;
@@ -13,6 +15,11 @@ use crate::policy::{normalize_clean_path, EffectiveSandboxPolicy, SandboxBackend
 
 /// Default character device path for the Linux KVM hypervisor (`/dev/kvm`).
 pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
+
+#[cfg(target_os = "linux")]
+const KVM_GET_API_VERSION: libc::c_ulong = 0xAE00;
+#[cfg(target_os = "linux")]
+const KVM_API_VERSION: libc::c_int = 12;
 
 /// A virtio-fs directory share attached to a `HypervisorSandbox` microVM.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -34,9 +41,34 @@ pub struct MicroVmConfig {
     pub virtio_fs_mounts: Vec<VirtioFsMount>,
 }
 
-/// Probe whether the KVM device node (`/dev/kvm` or a custom test path) exists on the host.
+/// Probe whether the KVM device node (`/dev/kvm` or a custom path) is usable on Linux
+/// by opening it and verifying `ioctl(KVM_GET_API_VERSION) == 12`.
+/// Always returns `false` on non-Linux hosts or regular files.
 pub fn probe_kvm_device(kvm_path: &Path) -> bool {
-    kvm_path.exists()
+    #[cfg(target_os = "linux")]
+    {
+        use std::fs::OpenOptions;
+        use std::os::fd::AsRawFd;
+
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(kvm_path) else {
+            return false;
+        };
+        // SAFETY: `ioctl(fd, KVM_GET_API_VERSION, 0)` takes no pointer argument and returns the KVM API version.
+        let version = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                KVM_GET_API_VERSION as _,
+                0 as libc::c_ulong,
+            )
+        };
+        version == KVM_API_VERSION
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = kvm_path;
+        false
+    }
 }
 
 /// Hardware-virtualized KVM microVM isolation backend (`x86_64` Intel VT-x / AMD-V and
@@ -44,6 +76,7 @@ pub fn probe_kvm_device(kvm_path: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct HypervisorSandbox {
     pub kvm_device_path: PathBuf,
+    pub vmm_binary: Option<PathBuf>,
 }
 
 impl Default for HypervisorSandbox {
@@ -53,10 +86,11 @@ impl Default for HypervisorSandbox {
 }
 
 impl HypervisorSandbox {
-    /// Construct a `HypervisorSandbox` using `/dev/kvm`.
+    /// Construct a `HypervisorSandbox` using `/dev/kvm` with no VMM runtime binary configured.
     pub fn new() -> Self {
         Self {
             kvm_device_path: PathBuf::from(DEFAULT_KVM_DEVICE_PATH),
+            vmm_binary: None,
         }
     }
 
@@ -64,14 +98,23 @@ impl HypervisorSandbox {
     pub fn with_kvm_path(path: impl Into<PathBuf>) -> Self {
         Self {
             kvm_device_path: path.into(),
+            vmm_binary: None,
         }
     }
 
-    fn build_virtio_fs_mounts(
+    /// Configure an external microVM VMM runtime binary (e.g. `cloud-hypervisor` or `qemu-system-*`).
+    pub fn with_vmm_binary(mut self, vmm_binary: impl Into<PathBuf>) -> Self {
+        self.vmm_binary = Some(vmm_binary.into());
+        self
+    }
+
+    /// Build virtio-fs mounts from `policy`, keeping parent directories read-only when only
+    /// child subdirectories are granted write access (never elevating a parent RO share to RW).
+    pub fn build_virtio_fs_mounts(
         policy: &EffectiveSandboxPolicy,
     ) -> Result<Vec<VirtioFsMount>, IsolationError> {
-        // Map normalized host path -> read_only (false when writable takes precedence)
-        let mut mounts_map: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        let mut ro_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut rw_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
         for read_path in &policy.read_paths {
             let clean = normalize_clean_path(read_path).ok_or_else(|| {
@@ -80,7 +123,7 @@ impl HypervisorSandbox {
                     read_path.display()
                 ))
             })?;
-            mounts_map.entry(clean).or_insert(true);
+            ro_paths.insert(clean);
         }
 
         for exec_path in &policy.exec_paths {
@@ -90,7 +133,7 @@ impl HypervisorSandbox {
                     exec_path.display()
                 ))
             })?;
-            mounts_map.entry(clean).or_insert(true);
+            ro_paths.insert(clean);
         }
 
         for write_path in &policy.write_paths {
@@ -100,7 +143,28 @@ impl HypervisorSandbox {
                     write_path.display()
                 ))
             })?;
-            mounts_map.insert(clean, false);
+            rw_paths.insert(clean);
+        }
+
+        // Preserve parent RO entries whenever a child subdir is RW; only mark an exact path RW
+        // if that exact path is requested in `write_paths` and does not share an exact RO path
+        // that has distinct RW children? Wait: if exact same path is in both `read_paths` and
+        // `write_paths`, that exact path must be writable (`read_only = false`), whereas if a
+        // parent `/ws` is in `read_paths` and only child `/ws/target` is in `write_paths`, `/ws`
+        // stays `read_only = true` and `/ws/target` is mounted separately with `read_only = false`.
+        let mut mounts_map: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        for p in &ro_paths {
+            mounts_map.insert(p.clone(), true);
+        }
+        for p in &rw_paths {
+            mounts_map.insert(p.clone(), false);
+        }
+
+        // Ensure no parent RO mount was accidentally promoted to RW unless explicitly in `rw_paths`.
+        for (path, read_only) in &mut mounts_map {
+            if !rw_paths.contains(path) {
+                *read_only = true;
+            }
         }
 
         let mounts = mounts_map
@@ -236,6 +300,15 @@ impl IsolationBackend for HypervisorSandbox {
             virtio_fs_mounts,
         };
 
+        let cgroup_limits = Some(CgroupLimits {
+            max_pids: policy.max_pids,
+            max_memory_bytes: policy.max_memory_mb.saturating_mul(1024 * 1024),
+            memory_swap_max_bytes: Some(0),
+            max_cpu_cores: policy.max_cpu_cores,
+            cpuset_mask: vcpu_affinity_mask,
+            kill_on_drop: true,
+        });
+
         Ok(SandboxExecutionPlan {
             backend: SandboxBackendKind::Hypervisor,
             argv: argv.to_vec(),
@@ -244,6 +317,18 @@ impl IsolationBackend for HypervisorSandbox {
             seccomp_plan: Some(seccomp_plan),
             memlock_bytes,
             microvm_config: Some(microvm_config),
+            cgroup_limits,
+            cpu_affinity_mask: vcpu_affinity_mask,
+            require_set_ai_thread: false,
+            selinux_exec_context: policy.selinux_exec_context.clone(),
+            drop_uid_gid: None,
+            working_dir: None,
+            env_overrides: BTreeMap::new(),
+            clear_env: false,
+            bind_tcp_ports: policy.bind_tcp_ports.clone(),
+            connect_tcp_ports: policy.connect_tcp_ports.clone(),
+            network_mode: policy.network_mode.clone(),
+            strict_write_paths: policy.strict_write_paths,
         })
     }
 
@@ -277,14 +362,43 @@ impl IsolationBackend for HypervisorSandbox {
             return Err(IsolationError::UnsupportedBackend {
                 requested: "Hypervisor".to_string(),
                 reason: format!(
-                    "KVM device '{}' is not available on this host",
+                    "KVM device '{}' is not available or KVM_GET_API_VERSION failed on this host",
                     vm_cfg.kvm_device_path.display()
                 ),
             });
         }
 
+        let Some(ref vmm_bin) = self.vmm_binary else {
+            return Err(IsolationError::UnsupportedBackend {
+                requested: "Hypervisor".to_string(),
+                reason: "no KVM microVM VMM runtime binary is configured on HypervisorSandbox"
+                    .to_string(),
+            });
+        };
+
+        if !vmm_bin.exists() {
+            return Err(IsolationError::UnsupportedBackend {
+                requested: "Hypervisor".to_string(),
+                reason: format!(
+                    "configured VMM runtime binary '{}' does not exist",
+                    vmm_bin.display()
+                ),
+            });
+        }
+
+        let cfg_json = serde_json::to_string(vm_cfg).map_err(|e| {
+            IsolationError::SandboxExecutionFailed(format!(
+                "failed to serialize MicroVmConfig: {e}"
+            ))
+        })?;
+
+        let child = Command::new(vmm_bin)
+            .env("MU_CI_ISOLATION_MICROVM_CONFIG", cfg_json)
+            .args(&plan.argv)
+            .spawn()?;
+
         Ok(IsolatedChildHandle {
-            pid: std::process::id(),
+            pid: child.id(),
             backend: SandboxBackendKind::Hypervisor,
         })
     }
@@ -315,6 +429,10 @@ mod tests {
             max_cpu_cores: 8,
             cpu_affinity_mask: None,
             require_set_ai_thread: false,
+            bind_tcp_ports: vec![],
+            connect_tcp_ports: vec![],
+            selinux_exec_context: None,
+            strict_write_paths: false,
         }
     }
 
@@ -353,9 +471,28 @@ mod tests {
     }
 
     #[test]
-    fn test_x86_64_hypervisor_plan_and_kvm_probe() {
-        let mock_kvm = NamedTempFile::new().expect("create mock /dev/kvm");
-        let sandbox = HypervisorSandbox::with_kvm_path(mock_kvm.path());
+    fn test_virtio_fs_mounts_keep_parent_ro_when_child_is_rw() {
+        let mut policy = sample_hypervisor_policy("x86_64");
+        policy.read_paths = vec![PathBuf::from("/var/lib/ws")];
+        policy.write_paths = vec![PathBuf::from("/var/lib/ws/target")];
+        policy.exec_paths = vec![];
+
+        let mounts = HypervisorSandbox::build_virtio_fs_mounts(&policy).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].host_path, PathBuf::from("/var/lib/ws"));
+        assert!(mounts[0].read_only);
+        assert_eq!(mounts[1].host_path, PathBuf::from("/var/lib/ws/target"));
+        assert!(!mounts[1].read_only);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_x86_64_hypervisor_plan_and_fail_closed_spawn_without_vmm_or_kvm() {
+        let regular_file = NamedTempFile::new().expect("create regular file");
+        // A regular file is not a /dev/kvm char device, so KVM_GET_API_VERSION probe fails cleanly
+        assert!(!probe_kvm_device(regular_file.path()));
+
+        let sandbox = HypervisorSandbox::with_kvm_path(regular_file.path());
         let mut policy = sample_hypervisor_policy("x86_64");
         policy.max_cpu_cores = 4;
         policy.max_memory_mb = 8192;
@@ -371,10 +508,7 @@ mod tests {
         assert_eq!(vm.memory_size_mb, 8192);
         assert_eq!(vm.virtio_fs_mounts.len(), 4);
 
-        let child = sandbox
-            .spawn_isolated(&plan)
-            .expect("spawn with mock kvm device");
-        assert_eq!(child.backend, SandboxBackendKind::Hypervisor);
-        assert!(child.pid > 0);
+        let err = sandbox.spawn_isolated(&plan).unwrap_err();
+        assert!(matches!(err, IsolationError::UnsupportedBackend { .. }));
     }
 }

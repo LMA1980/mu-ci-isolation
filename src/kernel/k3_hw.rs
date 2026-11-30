@@ -71,6 +71,41 @@ pub fn apply_rlimit_memlock(memlock_limit_kb: u64) -> Result<u64, IsolationError
     Ok(memlock_bytes)
 }
 
+/// Apply CPU core affinity bitmask (`sched_setaffinity`) to the calling thread on Linux.
+/// Rejects `mask == 0` with `IsolationError::HardwareConstraintViolation`.
+pub fn apply_cpu_affinity(mask: u32) -> Result<(), IsolationError> {
+    if mask == 0 {
+        return Err(IsolationError::HardwareConstraintViolation {
+            field: "cpu_affinity_mask".to_string(),
+            reason: "cpu_affinity_mask must not be 0".to_string(),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sched::{sched_setaffinity, CpuSet};
+        use nix::unistd::Pid;
+
+        let mut cpuset = CpuSet::new();
+        for cpu in 0..32usize {
+            if (mask & (1u32 << cpu)) != 0 {
+                cpuset.set(cpu).map_err(|e| {
+                    IsolationError::SandboxExecutionFailed(format!(
+                        "failed to set CPU {cpu} in CpuSet: {e}"
+                    ))
+                })?;
+            }
+        }
+        sched_setaffinity(Pid::from_raw(0), &cpuset).map_err(|e| {
+            IsolationError::SandboxExecutionFailed(format!(
+                "sched_setaffinity(mask={mask:#06x}) failed: {e}"
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
 /// Conditionally register a worker thread ID (`tid`) with `/proc/set_ai_thread` before
 /// pinning to SpacemiT K3 Cluster 1 (`A100`, cores `8–15`, mask `0xFF00`).
 ///
@@ -112,6 +147,46 @@ pub fn register_ai_thread_if_present(
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn write_u32_line_to_fd_no_alloc(
+    fd: std::os::fd::RawFd,
+    value: u32,
+) -> Result<(), IsolationError> {
+    let mut buf = [0u8; 24];
+    let mut digits = [0u8; 16];
+    let mut dlen = 0usize;
+    let mut n = value;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            dlen += 1;
+            n /= 10;
+        }
+        digits[..dlen].reverse();
+    }
+    buf[..dlen].copy_from_slice(&digits[..dlen]);
+    buf[dlen] = b'\n';
+    let len = dlen + 1;
+
+    // SAFETY: `write` on a valid open `fd` with stack buffer `buf`.
+    let rc = unsafe { libc::write(fd, buf.as_ptr().cast(), len) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "write({fd}, {value}) failed: {err}"
+        )));
+    }
+    if rc as usize != len {
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "short write to fd {fd}: wrote {rc} of {len} bytes"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +212,16 @@ mod tests {
             validate_memlock_limit(u64::MAX),
             Err(IsolationError::HardwareConstraintViolation { ref field, .. }) if field == "memlock_limit_kb"
         ));
+    }
+
+    #[test]
+    fn test_apply_cpu_affinity_rejects_zero_and_pins_core0() {
+        assert!(matches!(
+            apply_cpu_affinity(0),
+            Err(IsolationError::HardwareConstraintViolation { ref field, .. }) if field == "cpu_affinity_mask"
+        ));
+        // Core 0 exists on every single-core or multi-core Linux/macOS host
+        apply_cpu_affinity(0x0001).expect("pinning core 0 should succeed");
     }
 
     #[test]

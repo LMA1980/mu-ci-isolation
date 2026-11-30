@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IsolationError;
-use crate::policy::ceiling::{parse_ipv4_cidr, SandboxBackendKind};
+use crate::policy::ceiling::{parse_cidr, SandboxBackendKind};
 
-/// Layer 2: Repository-level desired security profile file (`.actionrunner/security.yml`).
+/// Layer 2: Repository-level desired security profile file (`.muci/security.yml` or `.actionrunner/security.yml`).
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct DesiredSecurityFile {
     pub default_profile: String,
     pub profiles: BTreeMap<String, DesiredProfileConfig>,
 }
 
-/// Layer 2: A named desired security profile within `.actionrunner/security.yml`.
+/// Layer 2: A named desired security profile within `.muci/security.yml`.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct DesiredProfileConfig {
     #[serde(default)]
@@ -35,6 +35,68 @@ pub struct DesiredProfileConfig {
     pub cpu_affinity_mask: Option<u32>,
     #[serde(default)]
     pub require_set_ai_thread: bool,
+    #[serde(default)]
+    pub bind_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub connect_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub selinux_exec_context: Option<String>,
+}
+
+impl DesiredProfileConfig {
+    /// Validate structural invariants of a single desired security profile.
+    pub fn validate(&self) -> Result<(), IsolationError> {
+        self.validate_named("<profile>")
+    }
+
+    fn validate_named(&self, name: &str) -> Result<(), IsolationError> {
+        if self.memlock_limit_kb == 0 || self.memlock_limit_kb == u64::MAX {
+            return Err(IsolationError::InvalidProfileConfig {
+                reason: format!(
+                    "profile '{name}' has invalid memlock_limit_kb ({}); must be bounded and > 0",
+                    self.memlock_limit_kb
+                ),
+            });
+        }
+
+        if self.max_pids == 0 {
+            return Err(IsolationError::InvalidProfileConfig {
+                reason: format!("profile '{name}' must have max_pids > 0"),
+            });
+        }
+
+        if self.max_memory_mb == Some(0) {
+            return Err(IsolationError::InvalidProfileConfig {
+                reason: format!("profile '{name}' cannot specify max_memory_mb = 0"),
+            });
+        }
+
+        if self.cpu_affinity_mask == Some(0) {
+            return Err(IsolationError::InvalidProfileConfig {
+                reason: format!("profile '{name}' cannot specify cpu_affinity_mask = 0"),
+            });
+        }
+
+        if let Some(ref ctx) = self.selinux_exec_context {
+            if ctx.trim().is_empty() {
+                return Err(IsolationError::InvalidProfileConfig {
+                    reason: format!("profile '{name}' cannot specify empty selinux_exec_context"),
+                });
+            }
+        }
+
+        for cidr in &self.network_egress_cidrs {
+            if let Err(err) = parse_cidr(cidr) {
+                return Err(IsolationError::InvalidProfileConfig {
+                    reason: format!(
+                        "profile '{name}' contains invalid network_egress_cidr '{cidr}': {err}"
+                    ),
+                });
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl DesiredSecurityFile {
@@ -80,43 +142,7 @@ impl DesiredSecurityFile {
                     reason: "profile name must not be empty".to_string(),
                 });
             }
-
-            if profile.memlock_limit_kb == 0 || profile.memlock_limit_kb == u64::MAX {
-                return Err(IsolationError::InvalidProfileConfig {
-                    reason: format!(
-                        "profile '{name}' has invalid memlock_limit_kb ({}); must be bounded and > 0",
-                        profile.memlock_limit_kb
-                    ),
-                });
-            }
-
-            if profile.max_pids == 0 {
-                return Err(IsolationError::InvalidProfileConfig {
-                    reason: format!("profile '{name}' must have max_pids > 0"),
-                });
-            }
-
-            if profile.max_memory_mb == Some(0) {
-                return Err(IsolationError::InvalidProfileConfig {
-                    reason: format!("profile '{name}' cannot specify max_memory_mb = 0"),
-                });
-            }
-
-            if profile.cpu_affinity_mask == Some(0) {
-                return Err(IsolationError::InvalidProfileConfig {
-                    reason: format!("profile '{name}' cannot specify cpu_affinity_mask = 0"),
-                });
-            }
-
-            for cidr in &profile.network_egress_cidrs {
-                if let Err(err) = parse_ipv4_cidr(cidr) {
-                    return Err(IsolationError::InvalidProfileConfig {
-                        reason: format!(
-                            "profile '{name}' contains invalid network_egress_cidr '{cidr}': {err}"
-                        ),
-                    });
-                }
-            }
+            profile.validate_named(name)?;
         }
 
         Ok(())
@@ -175,6 +201,7 @@ profiles:
       - /usr/bin
     network_egress_cidrs:
       - "192.0.2.128/25"
+      - "2001:db8:1::/48"
     memlock_limit_kb: 4194304
     max_pids: 64
     max_memory_mb: 16384
