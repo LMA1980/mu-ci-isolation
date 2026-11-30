@@ -311,7 +311,17 @@ impl CgroupV2Isolator {
                 if let Some(rel) = line.strip_prefix("0::") {
                     let trimmed = rel.trim().trim_start_matches('/');
                     if !trimmed.is_empty() {
-                        candidates.push(self.cgroup_root.join(trimmed));
+                        let mut cand = self.cgroup_root.join(trimmed);
+                        while cand != self.cgroup_root
+                            && cand.file_name() == Some(std::ffi::OsStr::new("supervisor"))
+                        {
+                            if !cand.pop() {
+                                break;
+                            }
+                        }
+                        if cand != self.cgroup_root && !candidates.contains(&cand) {
+                            candidates.push(cand);
+                        }
                     }
                 }
             }
@@ -645,5 +655,114 @@ mod tests {
             .expect("best effort should fall back cleanly");
         assert!(!lease.is_cgroup_enforced());
         assert_eq!(lease.rlimit_nproc_fallback(), Some(128));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_cgroup_v2_isolator_repeated_calls_from_supervisor_do_not_nest() {
+        let dir = TempDir::new().unwrap();
+        let proc_cgroup = dir.path().join("self_cgroup");
+        let cgroup_root = dir.path().join("cgroup");
+        let service_cg = cgroup_root.join("system.slice/mu-ci-worker.service");
+        let supervisor_cg = service_cg.join("supervisor");
+        fs::create_dir_all(&supervisor_cg).unwrap();
+
+        fs::write(&proc_cgroup, "0::/system.slice/mu-ci-worker.service\n").unwrap();
+        fs::write(
+            service_cg.join("cgroup.controllers"),
+            "cpuset cpu memory pids\n",
+        )
+        .unwrap();
+        fs::write(service_cg.join("cgroup.subtree_control"), "").unwrap();
+        fs::write(service_cg.join("cgroup.procs"), "1234\n").unwrap();
+
+        let isolator = CgroupV2Isolator::with_paths(&proc_cgroup, &cgroup_root);
+        let limits = CgroupLimits {
+            max_pids: 64,
+            max_memory_bytes: 512 * 1024 * 1024,
+            memory_swap_max_bytes: Some(0),
+            max_cpu_cores: 4,
+            cpuset_mask: Some(0x000F),
+            kill_on_drop: false,
+        };
+
+        // First call migrates daemon PID into <service_cg>/supervisor.
+        let lease1 = isolator
+            .create_sandbox_cgroup("job-1", &limits, CgroupEnforcementMode::Required)
+            .expect("first sandbox cgroup creation should succeed");
+        let sb1 = lease1.cgroup_path().unwrap().to_path_buf();
+        assert_eq!(sb1.parent(), Some(service_cg.as_path()));
+        assert_eq!(
+            fs::read_to_string(supervisor_cg.join("cgroup.procs")).unwrap(),
+            "1234\n"
+        );
+
+        // Simulate real cgroupfs behavior after migration: base/cgroup.procs is now empty
+        // and /proc/self/cgroup now reports the daemon inside .../supervisor.
+        fs::write(service_cg.join("cgroup.procs"), "").unwrap();
+        fs::write(
+            &proc_cgroup,
+            "0::/system.slice/mu-ci-worker.service/supervisor\n",
+        )
+        .unwrap();
+        // Even if supervisor/cgroup.subtree_control were writable, base must still resolve to service_cg.
+        fs::write(supervisor_cg.join("cgroup.subtree_control"), "").unwrap();
+
+        let lease2 = isolator
+            .create_sandbox_cgroup("job-2", &limits, CgroupEnforcementMode::Required)
+            .expect("second sandbox cgroup creation from supervisor should succeed");
+        let sb2 = lease2.cgroup_path().unwrap().to_path_buf();
+        assert_eq!(sb2.parent(), Some(service_cg.as_path()));
+
+        let lease3 = isolator
+            .create_sandbox_cgroup("job-3", &limits, CgroupEnforcementMode::Required)
+            .expect("third sandbox cgroup creation from supervisor should succeed");
+        let sb3 = lease3.cgroup_path().unwrap().to_path_buf();
+        assert_eq!(sb3.parent(), Some(service_cg.as_path()));
+
+        assert!(!supervisor_cg.join("supervisor").exists());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_cgroup_v2_isolator_strips_deeply_nested_supervisor_paths() {
+        let dir = TempDir::new().unwrap();
+        let proc_cgroup = dir.path().join("self_cgroup");
+        let cgroup_root = dir.path().join("cgroup");
+        let service_cg = cgroup_root.join("system.slice/mu-cd-agent.service");
+        let nested_sup = service_cg.join("supervisor/supervisor");
+        fs::create_dir_all(&nested_sup).unwrap();
+
+        fs::write(
+            &proc_cgroup,
+            "0::/system.slice/mu-cd-agent.service/supervisor/supervisor\n",
+        )
+        .unwrap();
+        fs::write(
+            service_cg.join("cgroup.controllers"),
+            "cpuset cpu memory pids\n",
+        )
+        .unwrap();
+        fs::write(service_cg.join("cgroup.subtree_control"), "").unwrap();
+        fs::write(service_cg.join("cgroup.procs"), "").unwrap();
+        // Make nested supervisor/supervisor look writable to verify stripping happens first.
+        fs::write(nested_sup.join("cgroup.subtree_control"), "").unwrap();
+
+        let isolator = CgroupV2Isolator::with_paths(&proc_cgroup, &cgroup_root);
+        let limits = CgroupLimits {
+            max_pids: 32,
+            max_memory_bytes: 256 * 1024 * 1024,
+            memory_swap_max_bytes: Some(0),
+            max_cpu_cores: 2,
+            cpuset_mask: None,
+            kill_on_drop: false,
+        };
+
+        let lease = isolator
+            .create_sandbox_cgroup("job-nested", &limits, CgroupEnforcementMode::Required)
+            .expect("nested supervisor path should strip back to service cgroup");
+        let sb_dir = lease.cgroup_path().unwrap().to_path_buf();
+        assert_eq!(sb_dir.parent(), Some(service_cg.as_path()));
+        assert!(!nested_sup.join("supervisor").exists());
     }
 }
