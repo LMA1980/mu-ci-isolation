@@ -3,15 +3,17 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::IsolationError;
+use crate::kernel::k3_hw::K3_CLUSTER1_A100_MASK;
 use crate::policy::ceiling::{
-    cidr_contains, normalize_clean_path, parse_ipv4_cidr, HostCeilingConfig, NetworkEgressMode,
-    SandboxBackendKind, MAX_K3_MEMLOCK_KB,
+    cidr_contains, host_core_mask, normalize_clean_path, parse_cidr, resolve_canonical_or_ancestor,
+    HostCeilingConfig, NetworkEgressMode, SandboxBackendKind, MAX_K3_MEMLOCK_KB,
 };
 use crate::policy::profile::DesiredProfileConfig;
 
-/// Layer 3: Per-task / per-stage sandbox configuration overrides (`ActionRunner.yml` / `MuConDe.yml`).
+/// Layer 3: Per-task / per-stage sandbox configuration overrides (`mu-ci.yml` / `mu-cd.yml`).
 ///
-/// May only attenuate (tighten) the grants defined in Layer 2 (`DesiredProfileConfig`).
+/// May only attenuate (tighten) the grants defined in Layer 2 (`DesiredProfileConfig`),
+/// except when escalating `Kernel -> Hypervisor` while `Hypervisor` is permitted by `HostCeiling`.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Default)]
 pub struct TaskSandboxConfig {
     pub backend: Option<SandboxBackendKind>,
@@ -28,6 +30,16 @@ pub struct TaskSandboxConfig {
     pub max_memory_mb: Option<u64>,
     pub cpu_affinity_mask: Option<u32>,
     pub require_set_ai_thread: Option<bool>,
+    #[serde(default)]
+    pub deny_all_writes: bool,
+    #[serde(default)]
+    pub bind_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub connect_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub selinux_exec_context: Option<String>,
+    #[serde(default)]
+    pub strict_write_paths: Option<bool>,
 }
 
 /// Verified effective sandbox policy resulting from the monotonic privilege intersection:
@@ -47,6 +59,14 @@ pub struct EffectiveSandboxPolicy {
     pub max_cpu_cores: u32,
     pub cpu_affinity_mask: Option<u32>,
     pub require_set_ai_thread: bool,
+    #[serde(default)]
+    pub bind_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub connect_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub selinux_exec_context: Option<String>,
+    #[serde(default)]
+    pub strict_write_paths: bool,
 }
 
 /// Resolve and verify the 3-layer monotonic privilege intersection:
@@ -60,6 +80,7 @@ pub fn resolve_effective_policy(
     task: &TaskSandboxConfig,
 ) -> Result<EffectiveSandboxPolicy, IsolationError> {
     ceiling.validate()?;
+    profile.validate()?;
 
     // =========================================================================
     // Layer 2 (DesiredProfile) vs Layer 1 (HostCeiling)
@@ -99,6 +120,30 @@ pub fn resolve_effective_policy(
         &ceiling.allowed_egress_cidrs,
     )?;
 
+    validate_tcp_port_ceiling(
+        "HostCeiling",
+        "bind_tcp_ports",
+        &profile.bind_tcp_ports,
+        &ceiling.allowed_bind_tcp_ports,
+    )?;
+    validate_tcp_port_ceiling(
+        "HostCeiling",
+        "connect_tcp_ports",
+        &profile.connect_tcp_ports,
+        &ceiling.allowed_connect_tcp_ports,
+    )?;
+
+    if let Some(ref ctx) = profile.selinux_exec_context {
+        if !ceiling.allowed_selinux_contexts.iter().any(|c| c == ctx) {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: "HostCeiling".to_string(),
+                offending_field: "selinux_exec_context".to_string(),
+                requested_value: ctx.clone(),
+                ceiling_value: format!("{:?}", ceiling.allowed_selinux_contexts),
+            });
+        }
+    }
+
     let effective_ceiling_memlock = ceiling.max_memlock_kb.min(MAX_K3_MEMLOCK_KB);
     if profile.memlock_limit_kb == 0
         || profile.memlock_limit_kb == u64::MAX
@@ -136,13 +181,38 @@ pub fn resolve_effective_policy(
         None => ceiling.max_memory_mb,
     };
 
-    if profile.cpu_affinity_mask == Some(0) {
-        return Err(IsolationError::SecurityGrantDenied {
-            violated_layer: "HostCeiling".to_string(),
-            offending_field: "cpu_affinity_mask".to_string(),
-            requested_value: "0x0000".to_string(),
-            ceiling_value: "non-zero core mask".to_string(),
-        });
+    let host_mask = host_core_mask(ceiling.max_cpu_cores);
+    if let Some(pmask) = profile.cpu_affinity_mask {
+        if pmask == 0 {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: "HostCeiling".to_string(),
+                offending_field: "cpu_affinity_mask".to_string(),
+                requested_value: "0x0000".to_string(),
+                ceiling_value: "non-zero core mask".to_string(),
+            });
+        }
+        let clamped_profile_mask = pmask & host_mask;
+        if clamped_profile_mask == 0 {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: "HostCeiling".to_string(),
+                offending_field: "cpu_affinity_mask".to_string(),
+                requested_value: format!("{pmask:#06x}"),
+                ceiling_value: format!(
+                    "{host_mask:#06x} (max_cpu_cores={})",
+                    ceiling.max_cpu_cores
+                ),
+            });
+        }
+        if profile.require_set_ai_thread && (clamped_profile_mask & K3_CLUSTER1_A100_MASK) == 0 {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: "HostCeiling".to_string(),
+                offending_field: "cpu_affinity_mask".to_string(),
+                requested_value: format!("{pmask:#06x}"),
+                ceiling_value: format!(
+                    "{host_mask:#06x} (must retain Cluster 1 A100 0xFF00 bits when require_set_ai_thread=true)"
+                ),
+            });
+        }
     }
 
     if profile.require_set_ai_thread && !ceiling.allow_spacemit_ai_thread {
@@ -158,16 +228,28 @@ pub fn resolve_effective_policy(
     // Layer 3 (TaskSandboxConfig) vs Layer 2 (DesiredProfile)
     // =========================================================================
     let effective_backend = match task.backend {
-        Some(b) => {
-            if b != profile.backend {
+        Some(requested) if requested == profile.backend => requested,
+        Some(SandboxBackendKind::Hypervisor) if profile.backend == SandboxBackendKind::Kernel => {
+            if !ceiling
+                .allowed_backends
+                .contains(&SandboxBackendKind::Hypervisor)
+            {
                 return Err(IsolationError::SecurityGrantDenied {
-                    violated_layer: "DesiredProfile".to_string(),
+                    violated_layer: "HostCeiling".to_string(),
                     offending_field: "backend".to_string(),
-                    requested_value: format!("{b:?}"),
-                    ceiling_value: format!("{:?}", profile.backend),
+                    requested_value: format!("{:?}", SandboxBackendKind::Hypervisor),
+                    ceiling_value: format!("{:?}", ceiling.allowed_backends),
                 });
             }
-            b
+            SandboxBackendKind::Hypervisor
+        }
+        Some(requested) => {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: "DesiredProfile".to_string(),
+                offending_field: "backend".to_string(),
+                requested_value: format!("{requested:?}"),
+                ceiling_value: format!("{:?}", profile.backend),
+            });
         }
         None => profile.backend,
     };
@@ -183,7 +265,17 @@ pub fn resolve_effective_policy(
         )?
     };
 
-    let effective_write_paths = if task.write_paths.is_empty() {
+    let effective_write_paths = if task.deny_all_writes {
+        if !task.write_paths.is_empty() {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: "TaskSandboxConfig".to_string(),
+                offending_field: "write_paths".to_string(),
+                requested_value: format!("{:?}", task.write_paths),
+                ceiling_value: "[] (deny_all_writes=true)".to_string(),
+            });
+        }
+        Vec::new()
+    } else if task.write_paths.is_empty() {
         profile_write_paths
     } else {
         validate_path_attenuation(
@@ -225,6 +317,57 @@ pub fn resolve_effective_policy(
             NetworkEgressMode::RestrictedCidrs(requested_cidrs.clone())
         }
     };
+
+    let effective_bind_tcp_ports = if task.bind_tcp_ports.is_empty() {
+        profile.bind_tcp_ports.clone()
+    } else {
+        validate_tcp_port_subset(
+            "DesiredProfile",
+            "bind_tcp_ports",
+            &task.bind_tcp_ports,
+            &profile.bind_tcp_ports,
+        )?;
+        task.bind_tcp_ports.clone()
+    };
+
+    let effective_connect_tcp_ports = if task.connect_tcp_ports.is_empty() {
+        profile.connect_tcp_ports.clone()
+    } else {
+        validate_tcp_port_subset(
+            "DesiredProfile",
+            "connect_tcp_ports",
+            &task.connect_tcp_ports,
+            &profile.connect_tcp_ports,
+        )?;
+        task.connect_tcp_ports.clone()
+    };
+
+    let effective_selinux_context =
+        match (&task.selinux_exec_context, &profile.selinux_exec_context) {
+            (Some(ctx), Some(pctx)) => {
+                if ctx != pctx {
+                    return Err(IsolationError::SecurityGrantDenied {
+                        violated_layer: "DesiredProfile".to_string(),
+                        offending_field: "selinux_exec_context".to_string(),
+                        requested_value: ctx.clone(),
+                        ceiling_value: pctx.clone(),
+                    });
+                }
+                Some(ctx.clone())
+            }
+            (Some(ctx), None) => {
+                if !ceiling.allowed_selinux_contexts.iter().any(|c| c == ctx) {
+                    return Err(IsolationError::SecurityGrantDenied {
+                        violated_layer: "HostCeiling".to_string(),
+                        offending_field: "selinux_exec_context".to_string(),
+                        requested_value: ctx.clone(),
+                        ceiling_value: format!("{:?}", ceiling.allowed_selinux_contexts),
+                    });
+                }
+                Some(ctx.clone())
+            }
+            (None, pctx) => pctx.clone(),
+        };
 
     let effective_memlock_kb = match task.memlock_limit_kb {
         Some(m) => {
@@ -287,7 +430,7 @@ pub fn resolve_effective_policy(
         None => profile.require_set_ai_thread,
     };
 
-    let effective_cpu_affinity_mask = match (task.cpu_affinity_mask, profile.cpu_affinity_mask) {
+    let unattenuated_mask = match (task.cpu_affinity_mask, profile.cpu_affinity_mask) {
         (Some(mask), Some(pmask)) => {
             if mask == 0 || (mask & !pmask) != 0 {
                 return Err(IsolationError::SecurityGrantDenied {
@@ -313,6 +456,35 @@ pub fn resolve_effective_policy(
         (None, pmask) => pmask,
     };
 
+    let effective_cpu_affinity_mask = match unattenuated_mask {
+        Some(mask) => {
+            let clamped = mask & host_mask;
+            if clamped == 0 {
+                return Err(IsolationError::SecurityGrantDenied {
+                    violated_layer: "HostCeiling".to_string(),
+                    offending_field: "cpu_affinity_mask".to_string(),
+                    requested_value: format!("{mask:#06x}"),
+                    ceiling_value: format!(
+                        "{host_mask:#06x} (max_cpu_cores={})",
+                        ceiling.max_cpu_cores
+                    ),
+                });
+            }
+            if effective_require_set_ai_thread && (clamped & K3_CLUSTER1_A100_MASK) == 0 {
+                return Err(IsolationError::SecurityGrantDenied {
+                    violated_layer: "HostCeiling".to_string(),
+                    offending_field: "cpu_affinity_mask".to_string(),
+                    requested_value: format!("{mask:#06x}"),
+                    ceiling_value: format!(
+                        "{host_mask:#06x} (must retain Cluster 1 A100 0xFF00 bits when require_set_ai_thread=true)"
+                    ),
+                });
+            }
+            Some(clamped)
+        }
+        None => None,
+    };
+
     Ok(EffectiveSandboxPolicy {
         node_id: ceiling.node_id.clone(),
         arch: ceiling.arch.clone(),
@@ -327,6 +499,10 @@ pub fn resolve_effective_policy(
         max_cpu_cores: ceiling.max_cpu_cores,
         cpu_affinity_mask: effective_cpu_affinity_mask,
         require_set_ai_thread: effective_require_set_ai_thread,
+        bind_tcp_ports: effective_bind_tcp_ports,
+        connect_tcp_ports: effective_connect_tcp_ports,
+        selinux_exec_context: effective_selinux_context,
+        strict_write_paths: task.strict_write_paths.unwrap_or(false),
     })
 }
 
@@ -336,10 +512,12 @@ fn validate_path_attenuation(
     requested_paths: &[PathBuf],
     allowed_prefixes: &[PathBuf],
 ) -> Result<Vec<PathBuf>, IsolationError> {
-    let mut normalized_prefixes = Vec::with_capacity(allowed_prefixes.len());
+    let mut canonical_prefixes = Vec::with_capacity(allowed_prefixes.len());
     for prefix in allowed_prefixes {
-        if let Some(clean) = normalize_clean_path(prefix) {
-            normalized_prefixes.push(clean);
+        if normalize_clean_path(prefix).is_some() {
+            if let Ok(canon) = resolve_canonical_or_ancestor(prefix) {
+                canonical_prefixes.push(canon);
+            }
         }
     }
 
@@ -354,15 +532,24 @@ fn validate_path_attenuation(
             });
         };
 
-        let is_covered = normalized_prefixes
+        let Ok(canon_req) = resolve_canonical_or_ancestor(&clean_req) else {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: violated_layer.to_string(),
+                offending_field: offending_field.to_string(),
+                requested_value: req.display().to_string(),
+                ceiling_value: format!("{allowed_prefixes:?}"),
+            });
+        };
+
+        let is_covered = canonical_prefixes
             .iter()
-            .any(|prefix| clean_req.starts_with(prefix));
+            .any(|prefix| canon_req.starts_with(prefix));
 
         if !is_covered {
             return Err(IsolationError::SecurityGrantDenied {
                 violated_layer: violated_layer.to_string(),
                 offending_field: offending_field.to_string(),
-                requested_value: req.display().to_string(),
+                requested_value: format!("{} (resolved: {})", req.display(), canon_req.display()),
                 ceiling_value: format!("{allowed_prefixes:?}"),
             });
         }
@@ -380,7 +567,7 @@ fn validate_cidr_attenuation(
     allowed_cidrs: &[String],
 ) -> Result<(), IsolationError> {
     for req_cidr in requested_cidrs {
-        if parse_ipv4_cidr(req_cidr).is_err() {
+        if parse_cidr(req_cidr).is_err() {
             return Err(IsolationError::SecurityGrantDenied {
                 violated_layer: violated_layer.to_string(),
                 offending_field: offending_field.to_string(),
@@ -406,9 +593,52 @@ fn validate_cidr_attenuation(
     Ok(())
 }
 
+fn validate_tcp_port_ceiling(
+    violated_layer: &str,
+    offending_field: &str,
+    requested_ports: &[u16],
+    ceiling_ports: &[u16],
+) -> Result<(), IsolationError> {
+    if ceiling_ports.is_empty() {
+        return Ok(());
+    }
+    for port in requested_ports {
+        if !ceiling_ports.contains(port) {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: violated_layer.to_string(),
+                offending_field: offending_field.to_string(),
+                requested_value: port.to_string(),
+                ceiling_value: format!("{ceiling_ports:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_tcp_port_subset(
+    violated_layer: &str,
+    offending_field: &str,
+    requested_ports: &[u16],
+    allowed_ports: &[u16],
+) -> Result<(), IsolationError> {
+    for port in requested_ports {
+        if !allowed_ports.contains(port) {
+            return Err(IsolationError::SecurityGrantDenied {
+                violated_layer: violated_layer.to_string(),
+                offending_field: offending_field.to_string(),
+                requested_value: port.to_string(),
+                ceiling_value: format!("{allowed_ports:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::TempDir;
 
     fn sample_ceiling() -> HostCeilingConfig {
         HostCeilingConfig {
@@ -428,12 +658,21 @@ mod tests {
                 PathBuf::from("/usr/bin"),
                 PathBuf::from("/var/lib/action-runner/.cargo/bin"),
             ],
-            allowed_egress_cidrs: vec!["192.0.2.0/24".to_string(), "198.51.100.0/24".to_string()],
+            allowed_egress_cidrs: vec![
+                "192.0.2.0/24".to_string(),
+                "198.51.100.0/24".to_string(),
+                "2001:db8::/32".to_string(),
+            ],
             max_memlock_kb: MAX_K3_MEMLOCK_KB,
             max_cpu_cores: 16,
             max_memory_mb: 28_672,
             max_pids: 512,
             allow_spacemit_ai_thread: true,
+            allowed_selinux_contexts: vec![],
+            require_selinux: false,
+            require_apparmor: false,
+            allowed_bind_tcp_ports: vec![],
+            allowed_connect_tcp_ports: vec![],
         }
     }
 
@@ -455,6 +694,9 @@ mod tests {
             max_memory_mb: Some(16_384),
             cpu_affinity_mask: Some(0xFF00),
             require_set_ai_thread: true,
+            bind_tcp_ports: vec![],
+            connect_tcp_ports: vec![],
+            selinux_exec_context: None,
         }
     }
 
@@ -475,6 +717,7 @@ mod tests {
             max_memory_mb: Some(8_192),
             cpu_affinity_mask: Some(0x0F00),
             require_set_ai_thread: Some(true),
+            ..Default::default()
         };
 
         let effective = resolve_effective_policy(&ceiling, &profile, &task)
@@ -505,6 +748,113 @@ mod tests {
         assert_eq!(effective.max_cpu_cores, 16);
         assert_eq!(effective.cpu_affinity_mask, Some(0x0F00));
         assert!(effective.require_set_ai_thread);
+    }
+
+    #[test]
+    fn test_cpu_affinity_clamping_and_a100_fail_closed() {
+        // 6-core node clamps default 0x00FF -> 0x003F cleanly
+        let mut ceiling = sample_ceiling();
+        ceiling.max_cpu_cores = 6;
+        ceiling.allow_spacemit_ai_thread = false;
+
+        let mut profile = sample_profile();
+        profile.cpu_affinity_mask = Some(0x00FF);
+        profile.require_set_ai_thread = false;
+
+        let effective = resolve_effective_policy(&ceiling, &profile, &TaskSandboxConfig::default())
+            .expect("0x00FF should clamp cleanly to 0x003F on 6-core node");
+        assert_eq!(effective.cpu_affinity_mask, Some(0x003F));
+
+        // 8-core node with require_set_ai_thread=true and 0xFF00 loses all A100 bits -> fail closed!
+        let mut k3_8c = sample_ceiling();
+        k3_8c.max_cpu_cores = 8;
+        let ai_profile = sample_profile();
+        let err = resolve_effective_policy(&k3_8c, &ai_profile, &TaskSandboxConfig::default())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IsolationError::SecurityGrantDenied {
+                ref violated_layer,
+                ref offending_field,
+                ..
+            } if violated_layer == "HostCeiling" && offending_field == "cpu_affinity_mask"
+        ));
+    }
+
+    #[test]
+    fn test_read_only_task_and_kernel_to_hypervisor_escalation() {
+        let mut ceiling = sample_ceiling();
+        let mut profile = sample_profile();
+        profile.cpu_affinity_mask = Some(0x00FF);
+        profile.require_set_ai_thread = false;
+
+        // Read-only task drops all write paths + escalates Kernel -> Hypervisor when ceiling allows
+        let ro_task = TaskSandboxConfig {
+            backend: Some(SandboxBackendKind::Hypervisor),
+            deny_all_writes: true,
+            ..Default::default()
+        };
+        let eff = resolve_effective_policy(&ceiling, &profile, &ro_task)
+            .expect("Kernel -> Hypervisor escalation and deny_all_writes should succeed");
+        assert_eq!(eff.backend, SandboxBackendKind::Hypervisor);
+        assert!(eff.write_paths.is_empty());
+
+        // Escalation fails closed when ceiling excludes Hypervisor
+        ceiling.allowed_backends = vec![SandboxBackendKind::Kernel];
+        let err = resolve_effective_policy(&ceiling, &profile, &ro_task).unwrap_err();
+        assert!(matches!(
+            err,
+            IsolationError::SecurityGrantDenied {
+                ref violated_layer,
+                ref offending_field,
+                ..
+            } if violated_layer == "HostCeiling" && offending_field == "backend"
+        ));
+
+        // Contradictory deny_all_writes=true with non-empty write_paths fails closed
+        let bad_ro = TaskSandboxConfig {
+            deny_all_writes: true,
+            write_paths: vec![PathBuf::from("/tmp")],
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_effective_policy(&sample_ceiling(), &profile, &bad_ro),
+            Err(IsolationError::SecurityGrantDenied { .. })
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_symlink_escape_rejected_during_policy_intersection() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("secret_ssh");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, ws.join("escape")).unwrap();
+
+        let mut ceiling = sample_ceiling();
+        ceiling.allowed_read_prefixes = vec![ws.clone()];
+        ceiling.allowed_write_prefixes = vec![ws.clone()];
+
+        let mut profile = sample_profile();
+        profile.read_paths = vec![ws.join("escape")];
+        profile.write_paths = vec![ws.clone()];
+        profile.cpu_affinity_mask = Some(0x000F);
+        profile.require_set_ai_thread = false;
+
+        let err = resolve_effective_policy(&ceiling, &profile, &TaskSandboxConfig::default())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IsolationError::SecurityGrantDenied {
+                ref violated_layer,
+                ref offending_field,
+                ..
+            } if violated_layer == "HostCeiling" && offending_field == "read_paths"
+        ));
     }
 
     #[test]
@@ -626,12 +976,14 @@ mod tests {
         let ceiling = sample_ceiling();
         let profile = sample_profile();
 
-        // 1. Backend mismatch between task and profile
-        let t_backend = TaskSandboxConfig {
-            backend: Some(SandboxBackendKind::Hypervisor),
+        // 1. Hypervisor -> Kernel downgrade denied at DesiredProfile layer
+        let mut hv_profile = profile.clone();
+        hv_profile.backend = SandboxBackendKind::Hypervisor;
+        let t_downgrade = TaskSandboxConfig {
+            backend: Some(SandboxBackendKind::Kernel),
             ..Default::default()
         };
-        let err = resolve_effective_policy(&ceiling, &profile, &t_backend).unwrap_err();
+        let err = resolve_effective_policy(&ceiling, &hv_profile, &t_downgrade).unwrap_err();
         assert!(matches!(
             err,
             IsolationError::SecurityGrantDenied {
@@ -751,7 +1103,7 @@ mod tests {
             } if violated_layer == "DesiredProfile" && offending_field == "require_set_ai_thread"
         ));
 
-        // 9. Task cpu_affinity_mask (0x00FF, cluster 0) not a subset of profile mask (0xFF00, cluster 1)
+        // 9. Task cpu_affinity_mask (0x01FF) not a subset of profile mask (0xFF00)
         let t_mask = TaskSandboxConfig {
             cpu_affinity_mask: Some(0x01FF),
             ..Default::default()

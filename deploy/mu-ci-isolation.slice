@@ -8,3 +8,7 @@ CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
 IOAccounting=yes
+TasksMax=2048
+
+[Install]
+WantedBy=slices.target
