@@ -44,6 +44,24 @@ pub const WRITE_ACCESS: u32 = ACCESS_READ_FILE
 /// Execute filesystem access bitmask (`read_file | read_dir | execute`).
 pub const EXEC_ACCESS: u32 = ACCESS_READ_FILE | ACCESS_READ_DIR | ACCESS_EXECUTE;
 
+/// File-compatible subset of `ACCESS_*` rights (excluding directory-only rights rejected by
+/// `landlock::PathBeneath` under `CompatLevel::HardRequirement`).
+#[cfg(any(target_os = "linux", test))]
+const FILE_COMPATIBLE_ACCESS_MASK: u32 =
+    ACCESS_READ_FILE | ACCESS_WRITE_FILE | ACCESS_TRUNCATE | ACCESS_EXECUTE | ACCESS_IOCTL_DEV;
+
+/// Restrict a raw `ACCESS_*` bitmask to file-compatible rights when the target path is not a
+/// directory (e.g. regular files like `/etc/hosts` or device nodes like `/dev/null`).
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+pub(crate) fn filter_access_mask_for_entry(access_mask: u32, is_dir: bool) -> u32 {
+    if is_dir {
+        access_mask
+    } else {
+        access_mask & FILE_COMPATIBLE_ACCESS_MASK
+    }
+}
+
 #[cfg(target_os = "linux")]
 const WRITE_BIT_MASK: u32 = ACCESS_WRITE_FILE
     | ACCESS_REMOVE_FILE
@@ -552,52 +570,60 @@ fn build_linux_ruleset(
     let mut requested_read_exec_rules = 0usize;
 
     for rule in rules {
+        let is_dir = std::fs::metadata(&rule.path)
+            .map(|m| m.is_dir())
+            .unwrap_or(true);
+        let effective_mask = filter_access_mask_for_entry(rule.access_mask, is_dir);
+        if effective_mask == 0 {
+            continue;
+        }
+
         let mut access = BitFlags::<AccessFs>::empty();
-        if (rule.access_mask & ACCESS_READ_FILE) != 0 {
+        if (effective_mask & ACCESS_READ_FILE) != 0 {
             access |= AccessFs::ReadFile;
         }
-        if (rule.access_mask & ACCESS_READ_DIR) != 0 {
+        if (effective_mask & ACCESS_READ_DIR) != 0 {
             access |= AccessFs::ReadDir;
         }
-        if (rule.access_mask & ACCESS_WRITE_FILE) != 0 {
+        if (effective_mask & ACCESS_WRITE_FILE) != 0 {
             access |= AccessFs::WriteFile;
         }
-        if (rule.access_mask & ACCESS_REMOVE_FILE) != 0 {
+        if (effective_mask & ACCESS_REMOVE_FILE) != 0 {
             access |= AccessFs::RemoveFile;
         }
-        if (rule.access_mask & ACCESS_REMOVE_DIR) != 0 {
+        if (effective_mask & ACCESS_REMOVE_DIR) != 0 {
             access |= AccessFs::RemoveDir;
         }
-        if (rule.access_mask & ACCESS_MAKE_REG) != 0 {
+        if (effective_mask & ACCESS_MAKE_REG) != 0 {
             access |= AccessFs::MakeReg;
         }
-        if (rule.access_mask & ACCESS_MAKE_DIR) != 0 {
+        if (effective_mask & ACCESS_MAKE_DIR) != 0 {
             access |= AccessFs::MakeDir;
         }
-        if (rule.access_mask & ACCESS_TRUNCATE) != 0 {
+        if (effective_mask & ACCESS_TRUNCATE) != 0 {
             access |= AccessFs::Truncate;
         }
-        if (rule.access_mask & ACCESS_EXECUTE) != 0 {
+        if (effective_mask & ACCESS_EXECUTE) != 0 {
             access |= AccessFs::Execute;
         }
-        if (rule.access_mask & ACCESS_MAKE_SYM) != 0 {
+        if (effective_mask & ACCESS_MAKE_SYM) != 0 {
             access |= AccessFs::MakeSym;
         }
-        if (rule.access_mask & ACCESS_MAKE_FIFO) != 0 {
+        if (effective_mask & ACCESS_MAKE_FIFO) != 0 {
             access |= AccessFs::MakeFifo;
         }
-        if (rule.access_mask & ACCESS_MAKE_SOCK) != 0 {
+        if (effective_mask & ACCESS_MAKE_SOCK) != 0 {
             access |= AccessFs::MakeSock;
         }
-        if (rule.access_mask & ACCESS_REFER) != 0 {
+        if (effective_mask & ACCESS_REFER) != 0 {
             access |= AccessFs::Refer;
         }
-        if (rule.access_mask & ACCESS_IOCTL_DEV) != 0 {
+        if (effective_mask & ACCESS_IOCTL_DEV) != 0 {
             access |= AccessFs::IoctlDev;
         }
 
-        let has_read_exec = (rule.access_mask & READ_OR_EXEC_BIT_MASK) != 0;
-        let has_write = (rule.access_mask & WRITE_BIT_MASK) != 0;
+        let has_read_exec = (effective_mask & READ_OR_EXEC_BIT_MASK) != 0;
+        let has_write = (effective_mask & WRITE_BIT_MASK) != 0;
         if has_read_exec {
             requested_read_exec_rules += 1;
         }
@@ -733,6 +759,28 @@ mod tests {
             PathBuf::from("/var/lib/action-runner/workspaces/repo")
         );
         assert_eq!(rules[3].access_mask, READ_ACCESS | WRITE_ACCESS);
+    }
+
+    #[test]
+    fn test_filter_access_mask_strips_dir_only_bits_for_files() {
+        let dir_mask = READ_ACCESS | WRITE_ACCESS | EXEC_ACCESS | ACCESS_IOCTL_DEV;
+        assert_eq!(filter_access_mask_for_entry(dir_mask, true), dir_mask);
+
+        let file_mask = filter_access_mask_for_entry(dir_mask, false);
+        assert_ne!(file_mask & ACCESS_READ_FILE, 0);
+        assert_ne!(file_mask & ACCESS_WRITE_FILE, 0);
+        assert_ne!(file_mask & ACCESS_TRUNCATE, 0);
+        assert_ne!(file_mask & ACCESS_EXECUTE, 0);
+        assert_ne!(file_mask & ACCESS_IOCTL_DEV, 0);
+        assert_eq!(file_mask & ACCESS_READ_DIR, 0);
+        assert_eq!(file_mask & ACCESS_REMOVE_DIR, 0);
+        assert_eq!(file_mask & ACCESS_REMOVE_FILE, 0);
+        assert_eq!(file_mask & ACCESS_MAKE_DIR, 0);
+        assert_eq!(file_mask & ACCESS_MAKE_REG, 0);
+        assert_eq!(file_mask & ACCESS_MAKE_SYM, 0);
+        assert_eq!(file_mask & ACCESS_MAKE_FIFO, 0);
+        assert_eq!(file_mask & ACCESS_MAKE_SOCK, 0);
+        assert_eq!(file_mask & ACCESS_REFER, 0);
     }
 
     #[test]
