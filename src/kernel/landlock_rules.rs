@@ -414,6 +414,34 @@ fn is_tmp_path(path: &Path) -> bool {
         || path.starts_with("/private/tmp/")
 }
 
+/// Probe the running Linux kernel's Landlock ABI version via
+/// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`.
+/// Returns `None` on non-Linux hosts or when Landlock is unsupported/disabled.
+pub fn detect_landlock_abi() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1 << 0;
+        // SAFETY: Passing NULL attr and 0 size with `LANDLOCK_CREATE_RULESET_VERSION` queries the ABI version.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<libc::c_void>(),
+                0 as libc::size_t,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if rc >= 1 {
+            Some(rc as u32)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn build_linux_ruleset(
     rules: &[LandlockPathRule],
@@ -425,23 +453,39 @@ fn build_linux_ruleset(
     };
     use std::io::ErrorKind;
 
-    // Require ABI V1-V3 core AccessFs rights as a HardRequirement, then switch to BestEffort
-    // to probe/layer ABI V4 (AccessNet), ABI V5 (IoctlDev), and ABI V6 (Scope).
-    let mut builder = Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::from_all(ABI::V3))
-        .map_err(|e| {
-            IsolationError::SandboxExecutionFailed(format!(
-                "failed to require Landlock ABI::V3 core FS rights: {e}"
-            ))
-        })?
-        .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(AccessFs::IoctlDev)
-        .map_err(|e| {
-            IsolationError::SandboxExecutionFailed(format!(
-                "failed to configure Landlock ABI::V5 IoctlDev: {e}"
-            ))
-        })?;
+    let kernel_abi = detect_landlock_abi().unwrap_or(0);
+    let require_v6 = kernel_abi >= 6;
+
+    // On kernels with Landlock ABI >= 6, enforce ABI::V6 (AccessFs including IoctlDev,
+    // AccessNet::{BindTcp, ConnectTcp}, and Scope::{AbstractUnixSocket, Signal}) as a
+    // HardRequirement. On older ABI < 6 test kernels, require ABI::V3 core FS rights and
+    // layer V4/V5/V6 best-effort.
+    let mut builder = if require_v6 {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_all(ABI::V6))
+            .map_err(|e| {
+                IsolationError::SandboxExecutionFailed(format!(
+                    "failed to require Landlock ABI::V6 AccessFs rights: {e}"
+                ))
+            })?
+    } else {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_all(ABI::V3))
+            .map_err(|e| {
+                IsolationError::SandboxExecutionFailed(format!(
+                    "failed to require Landlock ABI::V3 core FS rights: {e}"
+                ))
+            })?
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(AccessFs::IoctlDev)
+            .map_err(|e| {
+                IsolationError::SandboxExecutionFailed(format!(
+                    "failed to configure Landlock ABI::V5 IoctlDev: {e}"
+                ))
+            })?
+    };
 
     if !opts.bind_tcp_ports.is_empty() {
         builder = builder.handle_access(AccessNet::BindTcp).map_err(|e| {
@@ -483,6 +527,24 @@ fn build_linux_ruleset(
             ))
         })?
         .no_new_privs(opts.set_no_new_privs);
+
+    // Optional ABI::V7 audit flag: log denied accesses after execve when supported.
+    if kernel_abi >= 7 {
+        match ruleset.log_new_exec(true) {
+            Ok(updated) => {
+                ruleset = updated;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    "Landlock ABI {kernel_abi} declined RestrictSelfFlag::LogNewExec: {err}"
+                );
+                // Re-create is unnecessary; landlock-0.4 returns Err without mutating on unsupported flag.
+                return Err(IsolationError::SandboxExecutionFailed(format!(
+                    "failed to configure Landlock ABI::V7 LogNewExec audit flag: {err}"
+                )));
+            }
+        }
+    }
 
     let mut applied_fs_rules = 0usize;
     let mut applied_read_exec_rules = 0usize;
