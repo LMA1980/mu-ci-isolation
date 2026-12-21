@@ -417,6 +417,39 @@ pub fn openat_beneath_no_symlinks_fallback(
 }
 
 #[cfg(target_os = "linux")]
+fn open_dir_opath(path: &Path) -> Result<std::os::fd::OwnedFd, IsolationError> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        IsolationError::SandboxExecutionFailed(format!(
+            "openat('{}', O_PATH|O_DIRECTORY) failed: path contains interior NUL",
+            path.display()
+        ))
+    })?;
+    // SAFETY: `AT_FDCWD` and NUL-terminated `c_path` with `O_PATH | O_DIRECTORY | O_CLOEXEC`
+    // request zero Landlock `AccessFs` rights on directory anchors such as `/`.
+    let fd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "openat('{}', O_PATH|O_DIRECTORY) failed: {err}",
+            path.display()
+        )));
+    }
+    // SAFETY: `fd` is a valid newly opened descriptor returned by `openat`.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
 fn fstat_fd(fd: std::os::fd::RawFd) -> Result<libc::stat, IsolationError> {
     // SAFETY: `libc::stat` is plain C data valid when zero-initialized.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -790,7 +823,7 @@ fn child_setup_and_exec(
             _ => canonicalize_trusted_os_root(wd),
         };
         if let (Some(parent), Some(name)) = (real_wd.parent(), real_wd.file_name()) {
-            if let Ok(parent_f) = std::fs::File::open(parent) {
+            if let Ok(parent_f) = open_dir_opath(parent) {
                 use std::os::fd::AsRawFd;
                 let wd_fd = openat2_beneath_no_symlinks(
                     parent_f.as_raw_fd(),
@@ -801,7 +834,12 @@ fn child_setup_and_exec(
                 verified_wd = Some((real_wd.clone(), wd_fd));
             }
         }
-        std::env::set_current_dir(&real_wd)?;
+        std::env::set_current_dir(&real_wd).map_err(|err| {
+            IsolationError::SandboxExecutionFailed(format!(
+                "chdir('{}') failed: {err}",
+                real_wd.display()
+            ))
+        })?;
     }
 
     if orig_euid == 0 {
@@ -822,7 +860,7 @@ fn child_setup_and_exec(
     // 9. Verify Landlock leaf rules via openat2 (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS, or ENOSYS
     //    openat fallback). Rules inside `working_dir` are verified relative to `working_dir_fd`
     //    without canonicalizing symlinks so workspace symlink escapes fail closed with ELOOP.
-    let root_dir_file = std::fs::File::open("/")?;
+    let root_dir_file = open_dir_opath(Path::new("/"))?;
     {
         use std::os::fd::AsRawFd;
         for rule in normalized_rules {
