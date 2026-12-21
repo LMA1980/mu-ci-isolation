@@ -281,11 +281,19 @@ fn test_end_to_end_kernel_sandbox_landlock_namespaces_seccomp_and_k3_hw() {
     ) {
         Ok(proc_handle) => {
             let output = proc_handle.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !output.status.success()
+                && running_inside_confined_sandbox()
+                && output.status.code() == Some(126)
+                && stderr.contains("mu-sandbox-exec:")
+            {
+                // Nested `mu-sandbox-exec` inside an already-confined sandbox fails closed with 126.
+                return;
+            }
             assert!(
                 output.status.success(),
-                "sandboxed child exited non-zero: {:?}, stderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
+                "sandboxed child exited non-zero: {:?}, stderr={stderr}",
+                output.status
             );
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout).trim(),
