@@ -229,7 +229,14 @@ fn test_end_to_end_kernel_sandbox_landlock_namespaces_seccomp_and_k3_hw() {
 
     let mut run_profile = offline_profile.clone();
     run_profile.cpu_affinity_mask = Some(0x0001);
+    run_profile.read_paths.push(PathBuf::from("/etc/hosts"));
     run_profile.write_paths = vec![tmp_ws.path().to_path_buf(), PathBuf::from("/tmp")];
+    if cfg!(target_os = "linux") {
+        local_ceiling
+            .allowed_write_prefixes
+            .push(PathBuf::from("/dev/null"));
+        run_profile.write_paths.push(PathBuf::from("/dev/null"));
+    }
     let run_policy = resolve_effective_policy(
         &local_ceiling,
         &run_profile,
