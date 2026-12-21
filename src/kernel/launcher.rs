@@ -278,6 +278,9 @@ pub fn openat2_beneath_no_symlinks(
     };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            return openat_beneath_no_symlinks_fallback(dir_fd, rel_path, open_flags, mode);
+        }
         return Err(IsolationError::SandboxExecutionFailed(format!(
             "openat2('{}', RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) failed: {err}",
             rel_path.display()
@@ -285,6 +288,179 @@ pub fn openat2_beneath_no_symlinks(
     }
     // SAFETY: `fd` is a valid newly opened file descriptor returned by `SYS_openat2`.
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+
+/// Userspace `openat` fallback for environments where `SYS_openat2` returns `ENOSYS`
+/// (for example under systemd `RestrictSUIDSGID=yes` cBPF filters).
+///
+/// Enforces `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` semantics by rejecting absolute or `..`
+/// components, walking intermediate directories with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// and verifying both intermediate directories and the opened leaf via `fstat` (rejecting
+/// `S_IFLNK` with `ELOOP`, since Linux `openat(..., O_PATH | O_NOFOLLOW)` returns a symlink fd).
+#[cfg(target_os = "linux")]
+pub fn openat_beneath_no_symlinks_fallback(
+    dir_fd: std::os::fd::RawFd,
+    rel_path: &Path,
+    open_flags: i32,
+    mode: u32,
+) -> Result<std::os::fd::OwnedFd, IsolationError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    if rel_path.is_absolute() {
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "openat fallback requires a relative path, got '{}'",
+            rel_path.display()
+        )));
+    }
+
+    let mut segments = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => segments.push(seg),
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(IsolationError::SandboxExecutionFailed(format!(
+                    "openat fallback rejected path escaping dirfd ('{}'): {}",
+                    rel_path.display(),
+                    std::io::Error::from_raw_os_error(libc::EXDEV)
+                )));
+            }
+        }
+    }
+
+    let mut current_owned: Option<OwnedFd> = None;
+    let leaf_bytes: &[u8] = if segments.is_empty() {
+        b"."
+    } else {
+        for seg in &segments[..segments.len() - 1] {
+            let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+                IsolationError::SandboxExecutionFailed(
+                    "openat fallback path contains interior NUL".to_string(),
+                )
+            })?;
+            let parent_fd = current_owned.as_ref().map_or(dir_fd, AsRawFd::as_raw_fd);
+            // SAFETY: valid `parent_fd` and NUL-terminated single path segment.
+            let next_fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    c_seg.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0,
+                )
+            };
+            if next_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(IsolationError::SandboxExecutionFailed(format!(
+                    "openat fallback intermediate segment '{}' failed: {err}",
+                    rel_path.display()
+                )));
+            }
+            // SAFETY: `next_fd` is a valid newly opened descriptor.
+            let owned = unsafe { OwnedFd::from_raw_fd(next_fd) };
+            let st = fstat_fd(owned.as_raw_fd())?;
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                return Err(IsolationError::SandboxExecutionFailed(format!(
+                    "openat fallback rejected symlink component in '{}': {}",
+                    rel_path.display(),
+                    std::io::Error::from_raw_os_error(libc::ELOOP)
+                )));
+            }
+            if ftype != libc::S_IFDIR {
+                return Err(IsolationError::SandboxExecutionFailed(format!(
+                    "openat fallback expected directory component in '{}': {}",
+                    rel_path.display(),
+                    std::io::Error::from_raw_os_error(libc::ENOTDIR)
+                )));
+            }
+            current_owned = Some(owned);
+        }
+        segments[segments.len() - 1].as_bytes()
+    };
+
+    let c_leaf = CString::new(leaf_bytes).map_err(|_| {
+        IsolationError::SandboxExecutionFailed(
+            "openat fallback leaf contains interior NUL".to_string(),
+        )
+    })?;
+    let parent_fd = current_owned.as_ref().map_or(dir_fd, AsRawFd::as_raw_fd);
+    // SAFETY: valid `parent_fd` and NUL-terminated leaf segment.
+    let leaf_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c_leaf.as_ptr(),
+            open_flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if leaf_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "openat fallback leaf '{}' failed: {err}",
+            rel_path.display()
+        )));
+    }
+    // SAFETY: `leaf_fd` is a valid newly opened descriptor.
+    let owned_leaf = unsafe { OwnedFd::from_raw_fd(leaf_fd) };
+    let st = fstat_fd(owned_leaf.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "openat fallback rejected leaf symlink '{}': {}",
+            rel_path.display(),
+            std::io::Error::from_raw_os_error(libc::ELOOP)
+        )));
+    }
+    Ok(owned_leaf)
+}
+
+#[cfg(target_os = "linux")]
+fn open_dir_opath(path: &Path) -> Result<std::os::fd::OwnedFd, IsolationError> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        IsolationError::SandboxExecutionFailed(format!(
+            "openat('{}', O_PATH|O_DIRECTORY) failed: path contains interior NUL",
+            path.display()
+        ))
+    })?;
+    // SAFETY: `AT_FDCWD` and NUL-terminated `c_path` with `O_PATH | O_DIRECTORY | O_CLOEXEC`
+    // request zero Landlock `AccessFs` rights on directory anchors such as `/`.
+    let fd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "openat('{}', O_PATH|O_DIRECTORY) failed: {err}",
+            path.display()
+        )));
+    }
+    // SAFETY: `fd` is a valid newly opened descriptor returned by `openat`.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn fstat_fd(fd: std::os::fd::RawFd) -> Result<libc::stat, IsolationError> {
+    // SAFETY: `libc::stat` is plain C data valid when zero-initialized.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open descriptor and `st` is a valid mutable pointer.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(IsolationError::SandboxExecutionFailed(format!(
+            "fstat failed during openat fallback: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(st)
 }
 
 /// Format a single-entry `/proc/<pid>/{uid_map,gid_map}` line (`"<id> <id> 1\n"`).
@@ -317,13 +493,43 @@ pub fn run_sandbox_launcher(req: &SandboxLaunchRequest) -> Result<i32, Isolation
     let seccomp_plan = SeccompFilterBuilder::build_plan(&req.seccomp_arch)?;
     let _ = crate::kernel::seccomp::compile_cbpf(&seccomp_plan)?;
 
-    // Canonicalize trusted OS symlinked roots for Landlock rules so openat2 works cleanly.
+    // Resolve host OS paths outside `working_dir` (which may traverse distro symlinks in `/etc`,
+    // `/usr`, `/var`, `/bin`, `/lib`) while preserving workspace-relative rules un-canonicalized
+    // so symlinks inside an untrusted stage workspace fail closed during `openat2` verification.
+    let wd_pair = req.working_dir.as_deref().map(|raw_wd| {
+        let real_wd = match (raw_wd.parent(), raw_wd.file_name()) {
+            (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+                .map(|p| p.join(name))
+                .unwrap_or_else(|_| canonicalize_trusted_os_root(raw_wd)),
+            _ => canonicalize_trusted_os_root(raw_wd),
+        };
+        (raw_wd.to_path_buf(), real_wd)
+    });
     let normalized_rules: Vec<LandlockPathRule> = req
         .landlock_rules
         .iter()
-        .map(|r| LandlockPathRule {
-            path: canonicalize_trusted_os_root(&r.path),
-            access_mask: r.access_mask,
+        .map(|r| {
+            let path = if let Some((ref raw_wd, ref real_wd)) = wd_pair {
+                if let Ok(rel) = r.path.strip_prefix(raw_wd) {
+                    if rel.as_os_str().is_empty() {
+                        real_wd.clone()
+                    } else {
+                        real_wd.join(rel)
+                    }
+                } else if r.path.starts_with(real_wd) {
+                    r.path.clone()
+                } else {
+                    std::fs::canonicalize(&r.path)
+                        .unwrap_or_else(|_| canonicalize_trusted_os_root(&r.path))
+                }
+            } else {
+                std::fs::canonicalize(&r.path)
+                    .unwrap_or_else(|_| canonicalize_trusted_os_root(&r.path))
+            };
+            LandlockPathRule {
+                path,
+                access_mask: r.access_mask,
+            }
         })
         .collect();
 
@@ -606,21 +812,34 @@ fn child_setup_and_exec(
         apply_cpu_affinity(mask)?;
     }
 
+    let mut verified_wd: Option<(PathBuf, std::os::fd::OwnedFd)> = None;
     if let Some(ref wd) = req.working_dir {
-        // Verify working directory using openat2 when relative under canonical parent.
-        let real_wd = canonicalize_trusted_os_root(wd);
+        // Canonicalize the parent (trusted host path) and verify the `working_dir` leaf using
+        // `openat2` (or its `ENOSYS` `openat` fallback).
+        let real_wd = match (wd.parent(), wd.file_name()) {
+            (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+                .map(|p| p.join(name))
+                .unwrap_or_else(|_| canonicalize_trusted_os_root(wd)),
+            _ => canonicalize_trusted_os_root(wd),
+        };
         if let (Some(parent), Some(name)) = (real_wd.parent(), real_wd.file_name()) {
-            if let Ok(parent_f) = std::fs::File::open(parent) {
+            if let Ok(parent_f) = open_dir_opath(parent) {
                 use std::os::fd::AsRawFd;
-                let _verified = openat2_beneath_no_symlinks(
+                let wd_fd = openat2_beneath_no_symlinks(
                     parent_f.as_raw_fd(),
                     Path::new(name),
                     libc::O_PATH | libc::O_DIRECTORY,
                     0,
                 )?;
+                verified_wd = Some((real_wd.clone(), wd_fd));
             }
         }
-        std::env::set_current_dir(&real_wd)?;
+        std::env::set_current_dir(&real_wd).map_err(|err| {
+            IsolationError::SandboxExecutionFailed(format!(
+                "chdir('{}') failed: {err}",
+                real_wd.display()
+            ))
+        })?;
     }
 
     if orig_euid == 0 {
@@ -638,14 +857,27 @@ fn child_setup_and_exec(
         }
     }
 
-    // 9. Verify Landlock leaf rules via openat2 (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) after
-    //    canonicalizing trusted OS symlinked roots, then apply Landlock ABI V6 (+ optional V7).
-    let root_dir_file = std::fs::File::open("/")?;
+    // 9. Verify Landlock leaf rules via openat2 (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS, or ENOSYS
+    //    openat fallback). Rules inside `working_dir` are verified relative to `working_dir_fd`
+    //    without canonicalizing symlinks so workspace symlink escapes fail closed with ELOOP.
+    let root_dir_file = open_dir_opath(Path::new("/"))?;
     {
         use std::os::fd::AsRawFd;
         for rule in normalized_rules {
+            if !rule.path.exists() {
+                continue;
+            }
+            if let Some((ref real_wd, ref wd_fd)) = verified_wd {
+                if let Ok(rel) = rule.path.strip_prefix(real_wd) {
+                    if !rel.as_os_str().is_empty() {
+                        let _leaf_fd =
+                            openat2_beneath_no_symlinks(wd_fd.as_raw_fd(), rel, libc::O_PATH, 0)?;
+                    }
+                    continue;
+                }
+            }
             if let Ok(rel) = rule.path.strip_prefix("/") {
-                if !rel.as_os_str().is_empty() && rule.path.exists() {
+                if !rel.as_os_str().is_empty() {
                     let _leaf_fd = openat2_beneath_no_symlinks(
                         root_dir_file.as_raw_fd(),
                         rel,
@@ -977,5 +1209,84 @@ mod tests {
         let found = resolve_mu_sandbox_exec_bin();
         std::env::remove_var(MU_SANDBOX_EXEC_BIN_ENV);
         assert_eq!(found, Some(fake));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn test_openat_beneath_no_symlinks_fallback_enforces_beneath_and_no_symlinks() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let nested = dir.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let leaf = nested.join("file.txt");
+        std::fs::write(&leaf, b"ok").unwrap();
+
+        let outside_dir = tempfile::TempDir::new().unwrap();
+        let outside_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        symlink(outside_dir.path(), dir.path().join("symdir")).unwrap();
+        symlink(&outside_file, dir.path().join("symleaf")).unwrap();
+
+        let root_f = std::fs::File::open(dir.path()).unwrap();
+        let root_fd = root_f.as_raw_fd();
+
+        // 1. Valid nested directory and file succeed.
+        let _dir_fd = openat_beneath_no_symlinks_fallback(
+            root_fd,
+            Path::new("a/b"),
+            libc::O_PATH | libc::O_DIRECTORY,
+            0,
+        )
+        .expect("valid nested dir should open");
+        let _file_fd = openat_beneath_no_symlinks_fallback(
+            root_fd,
+            Path::new("a/b/file.txt"),
+            libc::O_PATH,
+            0,
+        )
+        .expect("valid nested file should open");
+
+        // 2. Parent traversal `..` is rejected (EXDEV).
+        let err_escape = openat_beneath_no_symlinks_fallback(
+            root_fd,
+            Path::new("a/../../etc/passwd"),
+            libc::O_PATH,
+            0,
+        )
+        .expect_err("parent traversal must fail");
+        assert!(
+            err_escape.to_string().contains("escaping")
+                || err_escape.to_string().contains("cross-device"),
+            "unexpected escape error: {err_escape}"
+        );
+
+        // 3. Intermediate symlink directory is rejected (ELOOP/ENOTDIR).
+        let err_symdir = openat_beneath_no_symlinks_fallback(
+            root_fd,
+            Path::new("symdir/secret.txt"),
+            libc::O_PATH,
+            0,
+        )
+        .expect_err("intermediate symlink dir must fail");
+        assert!(
+            err_symdir.to_string().contains("symlink")
+                || err_symdir.to_string().contains("Not a directory")
+                || err_symdir.to_string().contains("Too many levels"),
+            "unexpected symdir error: {err_symdir}"
+        );
+
+        // 4. Final leaf symlink with O_PATH is rejected (ELOOP via fstat).
+        let err_symleaf =
+            openat_beneath_no_symlinks_fallback(root_fd, Path::new("symleaf"), libc::O_PATH, 0)
+                .expect_err("leaf symlink with O_PATH must fail");
+        assert!(
+            err_symleaf.to_string().contains("symlink")
+                || err_symleaf.to_string().contains("Too many levels"),
+            "unexpected symleaf error: {err_symleaf}"
+        );
     }
 }
