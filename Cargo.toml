@@ -6,6 +6,10 @@ description = "3-layer monotonic privilege attenuation and dual-backend KernelSa
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 repository = "https://github.com/LMA1980/mu-ci-isolation"
 
+[[bin]]
+name = "mu-sandbox-exec"
+path = "src/bin/mu_sandbox_exec.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -29,7 +29,11 @@ pub struct VirtioFsMount {
     pub read_only: bool,
 }
 
-/// Multi-architecture (`x86_64` VT-x and RISC-V `H`-extension) KVM microVM configuration.
+/// Default `virtiofsd` binary name/path for KVM microVM directory shares.
+pub const DEFAULT_VIRTIOFSD_BIN: &str = "virtiofsd";
+
+/// Multi-architecture (`x86_64` VT-x, `aarch64` virtualization, and RISC-V `H`-extension)
+/// KVM microVM configuration.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct MicroVmConfig {
     pub arch: String,
@@ -42,15 +46,21 @@ pub struct MicroVmConfig {
 }
 
 /// Probe whether the KVM device node (`/dev/kvm` or a custom path) is usable on Linux
-/// by opening it and verifying `ioctl(KVM_GET_API_VERSION) == 12`.
-/// Always returns `false` on non-Linux hosts or regular files.
+/// by opening it with `O_RDWR | O_CLOEXEC` and verifying `ioctl(KVM_GET_API_VERSION) == 12`
+/// (`0xAE00`). Always returns `false` on non-Linux hosts or regular files.
 pub fn probe_kvm_device(kvm_path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::fs::OpenOptions;
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
 
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(kvm_path) else {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(kvm_path)
+        else {
             return false;
         };
         // SAFETY: `ioctl(fd, KVM_GET_API_VERSION, 0)` takes no pointer argument and returns the KVM API version.
@@ -69,6 +79,104 @@ pub fn probe_kvm_device(kvm_path: &Path) -> bool {
         let _ = kvm_path;
         false
     }
+}
+
+/// Return the canonical QEMU system emulator binary name for `arch`.
+pub fn qemu_binary_for_arch(arch: &str) -> Result<&'static str, IsolationError> {
+    match arch.trim() {
+        "x86_64" | "amd64" => Ok("qemu-system-x86_64"),
+        "riscv64" | "riscv64gc" => Ok("qemu-system-riscv64"),
+        "aarch64" | "arm64" => Ok("qemu-system-aarch64"),
+        other => Err(IsolationError::HardwareConstraintViolation {
+            field: "arch".to_string(),
+            reason: format!(
+                "unsupported QEMU KVM architecture '{other}'; expected 'x86_64', 'aarch64'/'arm64', or 'riscv64'/'riscv64gc'"
+            ),
+        }),
+    }
+}
+
+/// Build `virtiofsd` CLI arguments enforcing `--sandbox namespace` for a [`VirtioFsMount`].
+pub fn build_virtiofsd_args(mount: &VirtioFsMount, socket_path: &Path) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--socket-path"),
+        socket_path.as_os_str().to_os_string(),
+        OsString::from("--shared-dir"),
+        mount.host_path.as_os_str().to_os_string(),
+        OsString::from("--sandbox"),
+        OsString::from("namespace"),
+    ];
+    if mount.read_only {
+        args.push(OsString::from("--readonly"));
+    }
+    args
+}
+
+/// Build `qemu-system-{x86_64,riscv64,aarch64}` arguments for a [`MicroVmConfig`].
+///
+/// - `x86_64`: `-M microvm,accel=kvm`
+/// - `aarch64`: `-M virt,accel=kvm,gic-version=2`
+/// - `riscv64`: `-M virt,accel=kvm` (pinned to Cluster 0 `X100` `0x00FF` in `pre_exec`)
+pub fn build_qemu_args(
+    cfg: &MicroVmConfig,
+    virtiofs_sockets: &[(VirtioFsMount, PathBuf)],
+) -> Result<Vec<OsString>, IsolationError> {
+    let machine_arg = match cfg.arch.trim() {
+        "x86_64" | "amd64" => "microvm,accel=kvm",
+        "aarch64" | "arm64" => "virt,accel=kvm,gic-version=2",
+        "riscv64" | "riscv64gc" => "virt,accel=kvm",
+        other => {
+            return Err(IsolationError::HardwareConstraintViolation {
+                field: "arch".to_string(),
+                reason: format!("unsupported QEMU machine architecture '{other}'"),
+            });
+        }
+    };
+
+    let mut args: Vec<OsString> = vec![
+        OsString::from("-M"),
+        OsString::from(machine_arg),
+        OsString::from("-smp"),
+        OsString::from(cfg.vcpu_count.max(1).to_string()),
+        OsString::from("-m"),
+        OsString::from(format!("{}M", cfg.memory_size_mb.max(1))),
+        OsString::from("-nographic"),
+        OsString::from("-nodefaults"),
+        OsString::from("-no-reboot"),
+    ];
+
+    if !virtiofs_sockets.is_empty() {
+        args.push(OsString::from("-object"));
+        args.push(OsString::from(format!(
+            "memory-backend-memfd,id=mem,size={}M,share=on",
+            cfg.memory_size_mb.max(1)
+        )));
+        args.push(OsString::from("-numa"));
+        args.push(OsString::from("node,memdev=mem"));
+
+        let is_microvm = matches!(cfg.arch.trim(), "x86_64" | "amd64");
+        let fs_dev = if is_microvm {
+            "vhost-user-fs-device"
+        } else {
+            "vhost-user-fs-pci"
+        };
+
+        for (mount, sock_path) in virtiofs_sockets {
+            let chardev_id = format!("char{}", mount.tag);
+            args.push(OsString::from("-chardev"));
+            args.push(OsString::from(format!(
+                "socket,id={chardev_id},path={}",
+                sock_path.display()
+            )));
+            args.push(OsString::from("-device"));
+            args.push(OsString::from(format!(
+                "{fs_dev},queue-size=1024,chardev={chardev_id},tag={}",
+                mount.tag
+            )));
+        }
+    }
+
+    Ok(args)
 }
 
 /// Hardware-virtualized KVM microVM isolation backend (`x86_64` Intel VT-x / AMD-V and
@@ -237,7 +345,7 @@ impl IsolationBackend for HypervisorSandbox {
                     }
                 }
             }
-            "x86_64" | "amd64" => {
+            "x86_64" | "amd64" | "aarch64" | "arm64" => {
                 if policy.cpu_affinity_mask == Some(0) {
                     return Err(IsolationError::HardwareConstraintViolation {
                         field: "cpu_affinity_mask".to_string(),
@@ -249,7 +357,7 @@ impl IsolationBackend for HypervisorSandbox {
                 return Err(IsolationError::HardwareConstraintViolation {
                     field: "arch".to_string(),
                     reason: format!(
-                        "unsupported KVM microVM architecture '{other}'; expected 'x86_64' or 'riscv64'/'riscv64gc'"
+                        "unsupported KVM microVM architecture '{other}'; expected 'x86_64', 'aarch64'/'arm64', or 'riscv64'/'riscv64gc'"
                     ),
                 });
             }
@@ -276,7 +384,9 @@ impl IsolationBackend for HypervisorSandbox {
         let seccomp_plan = SeccompFilterBuilder::build_plan(&policy.arch)?;
         let virtio_fs_mounts = Self::build_virtio_fs_mounts(policy)?;
 
-        let is_riscv = matches!(policy.arch.trim(), "riscv64" | "riscv64gc");
+        let arch_trimmed = policy.arch.trim();
+        let is_riscv = matches!(arch_trimmed, "riscv64" | "riscv64gc");
+        let is_aarch64 = matches!(arch_trimmed, "aarch64" | "arm64");
         let vcpu_affinity_mask = if is_riscv {
             Some(policy.cpu_affinity_mask.unwrap_or(K3_CLUSTER0_X100_MASK))
         } else {
@@ -288,7 +398,14 @@ impl IsolationBackend for HypervisorSandbox {
             None => policy.max_cpu_cores.max(1),
         };
 
-        let canonical_arch = if is_riscv { "riscv64" } else { "x86_64" }.to_string();
+        let canonical_arch = if is_riscv {
+            "riscv64"
+        } else if is_aarch64 {
+            "aarch64"
+        } else {
+            "x86_64"
+        }
+        .to_string();
 
         let microvm_config = MicroVmConfig {
             arch: canonical_arch,
@@ -386,16 +503,102 @@ impl IsolationBackend for HypervisorSandbox {
             });
         }
 
-        let cfg_json = serde_json::to_string(vm_cfg).map_err(|e| {
-            IsolationError::SandboxExecutionFailed(format!(
-                "failed to serialize MicroVmConfig: {e}"
-            ))
-        })?;
+        let is_qemu_bin = vmm_bin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("qemu-system-"))
+            .unwrap_or(false);
 
-        let child = Command::new(vmm_bin)
-            .env("MU_CI_ISOLATION_MICROVM_CONFIG", cfg_json)
-            .args(&plan.argv)
-            .spawn()?;
+        let child = if is_qemu_bin {
+            let mut virtiofs_children: Vec<std::process::Child> = Vec::new();
+            let mut virtiofs_sockets: Vec<(VirtioFsMount, PathBuf)> = Vec::new();
+            let run_id = std::process::id();
+            let sock_dir = std::env::temp_dir().join(format!("mu-kvm-{run_id}"));
+            if !vm_cfg.virtio_fs_mounts.is_empty() {
+                std::fs::create_dir_all(&sock_dir)?;
+            }
+
+            for mount in &vm_cfg.virtio_fs_mounts {
+                let sock_path = sock_dir.join(format!("{}.sock", mount.tag));
+                let _ = std::fs::remove_file(&sock_path);
+                let args = build_virtiofsd_args(mount, &sock_path);
+                match Command::new(DEFAULT_VIRTIOFSD_BIN).args(&args).spawn() {
+                    Ok(fs_child) => {
+                        virtiofs_children.push(fs_child);
+                        virtiofs_sockets.push((mount.clone(), sock_path));
+                    }
+                    Err(err) => {
+                        for mut ch in virtiofs_children {
+                            let _ = ch.kill();
+                            let _ = ch.wait();
+                        }
+                        return Err(IsolationError::SandboxExecutionFailed(format!(
+                            "failed to spawn virtiofsd for mount '{}': {err}",
+                            mount.tag
+                        )));
+                    }
+                }
+            }
+
+            let qemu_args = match build_qemu_args(vm_cfg, &virtiofs_sockets) {
+                Ok(args) => args,
+                Err(err) => {
+                    for mut ch in virtiofs_children {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
+                    return Err(err);
+                }
+            };
+
+            let mut cmd = Command::new(vmm_bin);
+            cmd.args(&qemu_args);
+
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                let memlock_kb = plan.memlock_bytes / 1024;
+                let affinity = if matches!(vm_cfg.arch.as_str(), "riscv64" | "riscv64gc") {
+                    Some(vm_cfg.vcpu_affinity_mask.unwrap_or(K3_CLUSTER0_X100_MASK))
+                } else {
+                    vm_cfg.vcpu_affinity_mask
+                };
+                // SAFETY: pre_exec applies bounded RLIMIT_MEMLOCK and optional CPU affinity (X100 0x00FF on riscv64).
+                unsafe {
+                    cmd.pre_exec(move || {
+                        crate::kernel::k3_hw::apply_rlimit_memlock(memlock_kb)
+                            .map_err(std::io::Error::other)?;
+                        if let Some(mask) = affinity {
+                            crate::kernel::k3_hw::apply_cpu_affinity(mask)
+                                .map_err(std::io::Error::other)?;
+                        }
+                        Ok(())
+                    });
+                }
+            }
+
+            match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    for mut ch in virtiofs_children {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
+                    return Err(IsolationError::Io(err));
+                }
+            }
+        } else {
+            let cfg_json = serde_json::to_string(vm_cfg).map_err(|e| {
+                IsolationError::SandboxExecutionFailed(format!(
+                    "failed to serialize MicroVmConfig: {e}"
+                ))
+            })?;
+
+            Command::new(vmm_bin)
+                .env("MU_CI_ISOLATION_MICROVM_CONFIG", cfg_json)
+                .args(&plan.argv)
+                .spawn()?
+        };
 
         Ok(IsolatedChildHandle {
             pid: child.id(),
@@ -510,5 +713,89 @@ mod tests {
 
         let err = sandbox.spawn_isolated(&plan).unwrap_err();
         assert!(matches!(err, IsolationError::UnsupportedBackend { .. }));
+    }
+
+    #[test]
+    fn test_aarch64_hypervisor_plan_and_qemu_virtiofsd_args() {
+        let sandbox = HypervisorSandbox::new();
+        let mut policy = sample_hypervisor_policy("arm64");
+        policy.max_cpu_cores = 2;
+        policy.max_memory_mb = 2048;
+
+        let argv = vec![OsString::from("/usr/bin/env")];
+        let plan = sandbox
+            .build_execution_plan(&policy, &argv)
+            .expect("aarch64 hypervisor plan");
+        let vm = plan.microvm_config.expect("microvm_config");
+        assert_eq!(vm.arch, "aarch64");
+        assert_eq!(
+            qemu_binary_for_arch("aarch64").unwrap(),
+            "qemu-system-aarch64"
+        );
+        assert_eq!(
+            qemu_binary_for_arch("arm64").unwrap(),
+            "qemu-system-aarch64"
+        );
+        assert_eq!(
+            qemu_binary_for_arch("x86_64").unwrap(),
+            "qemu-system-x86_64"
+        );
+        assert_eq!(
+            qemu_binary_for_arch("riscv64gc").unwrap(),
+            "qemu-system-riscv64"
+        );
+
+        let socks: Vec<(VirtioFsMount, PathBuf)> = vm
+            .virtio_fs_mounts
+            .iter()
+            .map(|m| {
+                (
+                    m.clone(),
+                    PathBuf::from(format!("/run/mu-kvm/{}.sock", m.tag)),
+                )
+            })
+            .collect();
+        let qemu_args: Vec<String> = build_qemu_args(&vm, &socks)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(qemu_args.contains(&"virt,accel=kvm,gic-version=2".to_string()));
+        assert!(qemu_args.iter().any(|a| a.contains("vhost-user-fs-pci")));
+
+        let fs_args: Vec<String> = build_virtiofsd_args(
+            &vm.virtio_fs_mounts[0],
+            Path::new("/run/mu-kvm/virtiofs0.sock"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(fs_args.contains(&"--sandbox".to_string()));
+        assert!(fs_args.contains(&"namespace".to_string()));
+
+        // Verify x86_64 uses microvm and riscv64 uses virt,accel=kvm
+        let x86_vm = MicroVmConfig {
+            arch: "x86_64".to_string(),
+            ..vm.clone()
+        };
+        let x86_args: Vec<String> = build_qemu_args(&x86_vm, &socks)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(x86_args.contains(&"microvm,accel=kvm".to_string()));
+        assert!(x86_args.iter().any(|a| a.contains("vhost-user-fs-device")));
+
+        let rv_vm = MicroVmConfig {
+            arch: "riscv64".to_string(),
+            vcpu_affinity_mask: Some(K3_CLUSTER0_X100_MASK),
+            ..vm
+        };
+        let rv_args: Vec<String> = build_qemu_args(&rv_vm, &[])
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(rv_args.contains(&"virt,accel=kvm".to_string()));
     }
 }

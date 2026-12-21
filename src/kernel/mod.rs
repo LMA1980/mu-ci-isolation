@@ -1,16 +1,17 @@
 pub mod cgroup;
 pub mod k3_hw;
 pub mod landlock_rules;
+pub mod launcher;
 pub mod namespaces;
 pub mod seccomp;
 pub mod selinux;
+pub mod transient;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
-#[cfg(not(target_os = "linux"))]
 use std::process::Stdio;
 use std::process::{Command, ExitStatus, Output};
 
@@ -31,11 +32,18 @@ pub use k3_hw::{
     K3_CLUSTER1_A100_MASK,
 };
 pub use landlock_rules::{
-    apply_daemon_self_sandbox, DaemonSandboxReport, DaemonSandboxSpec, LandlockApplyOptions,
-    LandlockEnforcementStatus, LandlockPathRule, LandlockRuleBuilder, ACCESS_EXECUTE,
-    ACCESS_IOCTL_DEV, ACCESS_MAKE_DIR, ACCESS_MAKE_FIFO, ACCESS_MAKE_REG, ACCESS_MAKE_SOCK,
-    ACCESS_MAKE_SYM, ACCESS_READ_DIR, ACCESS_READ_FILE, ACCESS_REFER, ACCESS_REMOVE_DIR,
-    ACCESS_REMOVE_FILE, ACCESS_TRUNCATE, ACCESS_WRITE_FILE, EXEC_ACCESS, READ_ACCESS, WRITE_ACCESS,
+    apply_daemon_self_sandbox, detect_landlock_abi, DaemonSandboxReport, DaemonSandboxSpec,
+    LandlockApplyOptions, LandlockEnforcementStatus, LandlockPathRule, LandlockRuleBuilder,
+    ACCESS_EXECUTE, ACCESS_IOCTL_DEV, ACCESS_MAKE_DIR, ACCESS_MAKE_FIFO, ACCESS_MAKE_REG,
+    ACCESS_MAKE_SOCK, ACCESS_MAKE_SYM, ACCESS_READ_DIR, ACCESS_READ_FILE, ACCESS_REFER,
+    ACCESS_REMOVE_DIR, ACCESS_REMOVE_FILE, ACCESS_TRUNCATE, ACCESS_WRITE_FILE, EXEC_ACCESS,
+    READ_ACCESS, WRITE_ACCESS,
+};
+pub use launcher::{
+    build_clone3_flags, build_clone_args, build_open_how_beneath_no_symlinks,
+    canonicalize_trusted_os_root, format_single_id_map, resolve_mu_sandbox_exec_bin, CloneArgs,
+    OpenHow, SandboxLaunchRequest, CLONE_PIDFD, MU_SANDBOX_EXEC_BIN_ENV, RESOLVE_BENEATH,
+    RESOLVE_NO_SYMLINKS, SYS_CLONE3, SYS_OPENAT2,
 };
 pub use namespaces::{
     NamespaceCloneFlags, NamespaceIsolator, TmpfsMountSpec, CLONE_NEWCGROUP, CLONE_NEWIPC,
@@ -47,6 +55,11 @@ pub use seccomp::{
     DENIED_KERNEL_SURFACE_SYSCALLS,
 };
 pub use selinux::{detect_host_mac_posture, HostMacPosture, SelinuxEnforcer};
+pub use transient::{
+    build_kill_unit_args, build_stop_unit_args, should_use_transient_egress,
+    StartTransientUnitRequest, TransientUnitHandle, TransientUnitSpec, DEFAULT_BUSCTL_BIN,
+    DEFAULT_SYSTEMCTL_BIN, DEFAULT_SYSTEMD_RUN_BIN,
+};
 
 /// Standard I/O wiring for `KernelSandbox::spawn_isolated_with_io`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,8 +88,7 @@ pub struct IsolatedChildProcess {
     pub stdin: Option<File>,
     pub stdout: Option<File>,
     pub stderr: Option<File>,
-    #[cfg(not(target_os = "linux"))]
-    non_linux_child: Option<std::process::Child>,
+    managed_child: Option<std::process::Child>,
     waited: bool,
 }
 
@@ -88,36 +100,36 @@ impl IsolatedChildProcess {
 
     /// Wait for the sandboxed child to exit, cleaning up its cgroup lease afterward.
     pub fn wait(&mut self) -> Result<ExitStatus, IsolationError> {
-        #[cfg(target_os = "linux")]
-        let status = {
-            use std::os::unix::process::ExitStatusExt;
-            let mut raw_status: libc::c_int = 0;
-            loop {
-                // SAFETY: `waitpid` with a valid stack `raw_status` pointer.
-                let rc = unsafe { libc::waitpid(self.pid as libc::pid_t, &mut raw_status, 0) };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(IsolationError::Io(err));
-                }
-                break;
-            }
-            self.waited = true;
-            ExitStatus::from_raw(raw_status)
-        };
-
-        #[cfg(not(target_os = "linux"))]
-        let status = {
-            let mut child = self.non_linux_child.take().ok_or_else(|| {
-                IsolationError::SandboxExecutionFailed(
-                    "child process already waited on".to_string(),
-                )
-            })?;
+        let status = if let Some(mut child) = self.managed_child.take() {
             let st = child.wait()?;
             self.waited = true;
             st
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                let mut raw_status: libc::c_int = 0;
+                loop {
+                    // SAFETY: `waitpid` with a valid stack `raw_status` pointer.
+                    let rc = unsafe { libc::waitpid(self.pid as libc::pid_t, &mut raw_status, 0) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(IsolationError::Io(err));
+                    }
+                    break;
+                }
+                self.waited = true;
+                ExitStatus::from_raw(raw_status)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(IsolationError::SandboxExecutionFailed(
+                    "child process already waited on".to_string(),
+                ));
+            }
         };
 
         if let Some(ref mut lease) = self.cgroup_lease {
@@ -128,6 +140,20 @@ impl IsolatedChildProcess {
 
     /// Non-blocking poll for child completion.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, IsolationError> {
+        if let Some(ref mut child) = self.managed_child {
+            return match child.try_wait()? {
+                Some(st) => {
+                    self.waited = true;
+                    let _ = self.managed_child.take();
+                    if let Some(ref mut lease) = self.cgroup_lease {
+                        let _ = lease.kill_and_cleanup();
+                    }
+                    Ok(Some(st))
+                }
+                None => Ok(None),
+            };
+        }
+
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::ExitStatusExt;
@@ -155,22 +181,9 @@ impl IsolatedChildProcess {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let Some(ref mut child) = self.non_linux_child else {
-                return Err(IsolationError::SandboxExecutionFailed(
-                    "child process already waited on".to_string(),
-                ));
-            };
-            match child.try_wait()? {
-                Some(st) => {
-                    self.waited = true;
-                    let _ = self.non_linux_child.take();
-                    if let Some(ref mut lease) = self.cgroup_lease {
-                        let _ = lease.kill_and_cleanup();
-                    }
-                    Ok(Some(st))
-                }
-                None => Ok(None),
-            }
+            Err(IsolationError::SandboxExecutionFailed(
+                "child process already waited on".to_string(),
+            ))
         }
     }
 
@@ -213,19 +226,17 @@ impl IsolatedChildProcess {
 
     /// Forcefully terminate the sandboxed child and any processes in its cgroup.
     pub fn kill(&mut self) -> Result<(), IsolationError> {
-        #[cfg(target_os = "linux")]
-        {
-            if !self.waited && self.pid > 0 {
-                // SAFETY: `kill(pid, SIGKILL)` on valid positive PID.
-                unsafe {
-                    libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+        if let Some(ref mut child) = self.managed_child {
+            let _ = child.kill();
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                if !self.waited && self.pid > 0 {
+                    // SAFETY: `kill(pid, SIGKILL)` on valid positive PID.
+                    unsafe {
+                        libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+                    }
                 }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            if let Some(ref mut child) = self.non_linux_child {
-                let _ = child.kill();
             }
         }
         if let Some(ref mut lease) = self.cgroup_lease {
@@ -493,13 +504,16 @@ impl KernelSandbox {
                 stdin,
                 stdout,
                 stderr,
-                non_linux_child: Some(child),
+                managed_child: Some(child),
                 waited: false,
             })
         }
 
         #[cfg(target_os = "linux")]
         {
+            if let Some(launcher_bin) = resolve_mu_sandbox_exec_bin() {
+                return spawn_via_mu_sandbox_exec(self, &launcher_bin, plan, stdio, lease);
+            }
             spawn_linux_isolated_process(self, plan, stdio, lease)
         }
     }
@@ -720,13 +734,76 @@ fn validate_selinux_for_plan(
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
 fn to_std_stdio(mode: SandboxStdioMode) -> Stdio {
     match mode {
         SandboxStdioMode::Inherit => Stdio::inherit(),
         SandboxStdioMode::Null => Stdio::null(),
         SandboxStdioMode::Piped => Stdio::piped(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_via_mu_sandbox_exec(
+    sandbox: &KernelSandbox,
+    launcher_bin: &std::path::Path,
+    plan: &SandboxExecutionPlan,
+    stdio: SandboxStdioConfig,
+    mut lease: Option<CgroupLease>,
+) -> Result<IsolatedChildProcess, IsolationError> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let rlimit_nproc = lease
+        .as_ref()
+        .and_then(|l| l.rlimit_nproc_fallback())
+        .map(|n| n as u32);
+    let req = SandboxLaunchRequest::from_plan(
+        plan,
+        sandbox.proc_ai_thread_path.clone(),
+        None,
+        true,
+        rlimit_nproc,
+    )?;
+
+    let req_file = launcher::write_request_to_inheritable_fd(&req)?;
+    let req_fd = req_file.as_raw_fd();
+
+    let mut cmd = Command::new(launcher_bin);
+    cmd.arg("--request-fd")
+        .arg(req_fd.to_string())
+        .stdin(to_std_stdio(stdio.stdin))
+        .stdout(to_std_stdio(stdio.stdout))
+        .stderr(to_std_stdio(stdio.stderr));
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(ref mut l) = lease {
+                let _ = l.kill_and_cleanup();
+            }
+            return Err(IsolationError::Io(err));
+        }
+    };
+    drop(req_file);
+
+    let pid = child.id();
+    if let Some(ref l) = lease {
+        let _ = l.attach_pid(pid);
+    }
+
+    let stdin = child.stdin.take().map(|s| File::from(OwnedFd::from(s)));
+    let stdout = child.stdout.take().map(|s| File::from(OwnedFd::from(s)));
+    let stderr = child.stderr.take().map(|s| File::from(OwnedFd::from(s)));
+
+    Ok(IsolatedChildProcess {
+        pid,
+        backend: SandboxBackendKind::Kernel,
+        cgroup_lease: lease,
+        stdin,
+        stdout,
+        stderr,
+        managed_child: Some(child),
+        waited: false,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1250,6 +1327,7 @@ fn spawn_linux_isolated_process(
         stdin: stdin_parent,
         stdout: stdout_parent,
         stderr: stderr_parent,
+        managed_child: None,
         waited: false,
     })
 }
